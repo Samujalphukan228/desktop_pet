@@ -1,11 +1,29 @@
 #!/usr/bin/env bash
-# Quick installer for Arch Linux
-set -e
-echo "Installing dependencies via pacman..."
-sudo pacman -S --needed python-pyqt5 python-psutil python-pynput
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "Installing Desktop Cat dependencies..."
+
+if command -v pacman >/dev/null 2>&1; then
+  sudo pacman -S --needed python-pyqt5 python-psutil xorg-xprop curl
+  if pacman -Si python-pynput >/dev/null 2>&1; then
+    sudo pacman -S --needed python-pynput || true
+  fi
+else
+  echo "pacman not found — install PyQt5 and psutil with your package manager."
+fi
+
+if ! python3 -c "import pynput" 2>/dev/null; then
+  echo "Installing optional pynput via pip..."
+  pip install -r "$ROOT/requirements-optional.txt" --break-system-packages 2>/dev/null \
+    || pip install --user -r "$ROOT/requirements-optional.txt"
+fi
+
+chmod +x "$ROOT/run.sh"
+
 echo ""
-echo "If python-pynput isn't found in pacman, install it via pip instead:"
-echo "  pip install pynput --break-system-packages"
+echo "Done. Run:"
+echo "  $ROOT/run.sh"
 echo ""
-echo "Done! Run the pet with:"
-echo "  QT_QPA_PLATFORM=xcb python3 $(dirname "$(readlink -f "$0")")/pet.py"
+echo "Optional autostart: copy desktop-pet.desktop to ~/.config/autostart/"
+echo "  and set Exec= to: cd $ROOT && ./run.sh"

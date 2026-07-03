@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Desktop Cat
+Comment=A cat that sits on your screen edge with a system utility panel
+Exec=sh -c 'cd %h/code/desktop_pet && ./run.sh'
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """
-Desktop Cat Pet — A beautifully drawn black cat that walks on your desktop.
+Desktop Cat Pet — A black cat that sits on your desktop.
 NO background. NO box. Just a cat on your screen.
 """
 
-import sys
 import os
+import sys
+
+# Frameless always-on-top needs X11 / XWayland (not native Wayland Qt).
+os.environ["QT_QPA_PLATFORM"] = "xcb"
+os.environ.setdefault("RESOURCE_NAME", "desktop_pet")
+if not os.environ.get("DISPLAY") and os.environ.get("WAYLAND_DISPLAY"):
+    os.environ.setdefault("DISPLAY", ":0")
+
 import json
 import math
+import re
 import time
 import random
 import threading
@@ -19,16 +27,19 @@ from pathlib import Path
 
 import psutil
 
+from cat_design import CatDraw, make_tray_icon
+
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QSystemTrayIcon, QMenu, QAction,
     QInputDialog, QLineEdit, QDialog, QVBoxLayout, QHBoxLayout,
-    QLabel, QListWidget, QPushButton, QProgressBar, QGroupBox,
-    QGridLayout, QSlider
+    QLabel, QListWidget, QListWidgetItem, QPushButton, QProgressBar,
+    QGroupBox, QGridLayout, QSlider, QMessageBox, QTabWidget, QTextEdit,
+    QFrame, QScrollArea, QSizePolicy,
 )
-from PyQt5.QtCore import Qt, QTimer, QPoint, QPointF, QRect, QRectF
+from PyQt5.QtCore import Qt, QTimer, QPoint, QPointF, QRect, QRectF, QEvent
 from PyQt5.QtGui import (
     QPainter, QColor, QBrush, QPen, QFont, QFontMetrics,
-    QIcon, QPixmap, QPainterPath, QPolygonF, QRadialGradient
+    QIcon, QPixmap, QPainterPath, QPolygonF, QRadialGradient,
 )
 
 try:
@@ -40,45 +51,88 @@ except Exception:
 DEFAULT_SCALE = 1.0
 MIN_SCALE = 0.3
 MAX_SCALE = 3.5
-GROUND_MARGIN = 46
 TICK_MS = 33
-SAVE_PATH = Path.home() / ".cat_pet_save.json"
-SETTINGS_PATH = Path.home() / ".cat_pet_settings.json"
+
+# Layout — window size must match where paws are drawn (see ground_line_y)
+CAT_LOGIC_W = 196
+CAT_LOGIC_H = 112
+SIDE_PAD = 22
+BUBBLE_PAD = 46
+FOOT_PAD = 10
+STATUS_BAR_H = 22
+EDGE_MARGIN = 8
+CONFIG_DIR = Path.home() / ".config" / "desktop_pet"
+SAVE_PATH = CONFIG_DIR / "save.json"
+SETTINGS_PATH = CONFIG_DIR / "settings.json"
+NOTES_PATH = CONFIG_DIR / "notes.txt"
+
+DEFAULT_UTIL = {
+    "hud": False,
+    "alerts": True,
+    "alert_cooldown": 300,
+    "cpu_alert": 90,
+    "ram_alert": 92,
+    "temp_alert": 85,
+    "disk_alert": 90,
+    "battery_alert": 15,
+    "sidebar": True,
+    "edge": "right",
+    "smart_tips": True,
+    "break_reminder_min": 90,
+    "dnd": False,
+    "weather_city": "",
+    "process_watch": [],
+}
+
+SIDEBAR_MARGIN = 6
+SIDEBAR_BUBBLE_PAD = 4
+SIDEBAR_SIDE_PAD = 4
+SIDEBAR_FOOT_PAD = 4
+PANEL_WIDTH = 400
+PANEL_MAX_HEIGHT = 640
+CLICK_SLOP = 5
+
+# ezconfig-web dark theme (site.css)
+UI = {
+    "bg": "#121212",
+    "surface": "#1a1a1a",
+    "inset": "#161616",
+    "text": "#d4d4d4",
+    "heading": "#fafafa",
+    "muted": "#9e9e9e",
+    "ghost": "#616161",
+    "rule": "#2e2e2e",
+    "border": "#383838",
+    "link": "#6cb6ff",
+    "accent": "#c45c00",
+    "good": "#98c379",
+    "bad": "#f07178",
+}
 
 
-# ═══════════════════════════════════════════════════════════════
-#  COLORS
-# ═══════════════════════════════════════════════════════════════
-class C:
-    BG            = QColor(0, 0, 0, 0)          # fully transparent
-    FUR_BASE      = QColor(30, 28, 32)
-    FUR_DARK      = QColor(18, 16, 20)
-    FUR_MID       = QColor(42, 40, 48)
-    FUR_LIGHT     = QColor(62, 58, 68)
-    FUR_HIGHLIGHT = QColor(85, 80, 95)
-    FUR_EDGE      = QColor(12, 10, 14)
-    BELLY         = QColor(52, 48, 58)
-    CHEST_WHITE   = QColor(210, 205, 215, 100)
-    EYE_OUTER     = QColor(50, 180, 80)
-    EYE_INNER     = QColor(100, 240, 130)
-    EYE_PUPIL     = QColor(5, 5, 5)
-    EYE_SHINE     = QColor(255, 255, 255, 230)
-    EYE_SHINE2    = QColor(255, 255, 255, 100)
-    NOSE          = QColor(175, 115, 115)
-    NOSE_SHINE    = QColor(220, 170, 170, 120)
-    MOUTH         = QColor(140, 95, 95)
-    WHISKER       = QColor(190, 190, 200, 140)
-    INNER_EAR     = QColor(145, 105, 115)
-    INNER_EAR2    = QColor(165, 120, 130, 180)
-    PAW_PAD       = QColor(110, 80, 90)
-    PAW_BEAN      = QColor(130, 95, 105)
-    TONGUE        = QColor(215, 125, 130)
-    COLLAR        = QColor(180, 50, 50)
-    COLLAR_DARK   = QColor(140, 35, 35)
-    BELL          = QColor(240, 215, 70)
-    BELL_SHINE    = QColor(255, 250, 180)
-    TAIL_TIP      = QColor(55, 50, 60)
-    SHADOW        = QColor(0, 0, 0, 25)
+def _migrate_legacy_config():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    legacy = [
+        (Path.home() / ".cat_pet_save.json", SAVE_PATH),
+        (Path.home() / ".cat_pet_settings.json", SETTINGS_PATH),
+    ]
+    for old, new in legacy:
+        if old.exists() and not new.exists():
+            try:
+                old.rename(new)
+            except Exception:
+                pass
+
+
+_migrate_legacy_config()
+
+
+def work_area():
+    """Usable desktop rect (excludes taskbar/panels)."""
+    screen = QApplication.primaryScreen()
+    if screen:
+        return screen.availableGeometry()
+    return QApplication.desktop().availableGeometry()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -156,6 +210,199 @@ def notify(title, body):
     return False
 
 
+_OVERLAY_WM_STATES = (
+    "_NET_WM_STATE_ABOVE",
+    "_NET_WM_STATE_SKIP_TASKBAR",
+)
+
+_PET_WM_CLASSES = frozenset({
+    "desktop_pet", "desktop cat", "pet.py", "python3", "python",
+})
+
+
+def _widget_xid(widget):
+    try:
+        wid = widget.winId()
+        return int(wid) if wid else 0
+    except Exception:
+        return 0
+
+
+def _run_quiet(cmd, **kwargs):
+    try:
+        subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=kwargs.get("timeout", 3),
+            check=False,
+            text=kwargs.get("text", False),
+        )
+    except Exception:
+        pass
+
+
+def apply_overlay_props(widget, retries=6):
+    """Always-on-top overlay props (not sticky — we follow the active workspace)."""
+    xid = _widget_xid(widget)
+    if xid <= 0:
+        if retries > 0:
+            QTimer.singleShot(120, lambda: apply_overlay_props(widget, retries - 1))
+        return
+    if not shutil.which("xprop"):
+        return
+    _run_quiet([
+        "xprop", "-id", str(xid),
+        "-f", "_NET_WM_STATE", "32a",
+        "-set", "_NET_WM_STATE",
+        *_OVERLAY_WM_STATES,
+    ])
+    _run_quiet([
+        "xprop", "-id", str(xid),
+        "-f", "WM_CLASS", "8u",
+        "-set", "WM_CLASS", "desktop_pet", "Desktop Cat",
+    ])
+
+
+def get_active_workspace():
+    """Return (backend, workspace_id) for the focused desktop, or None."""
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        try:
+            data = json.loads(subprocess.check_output(
+                ["hyprctl", "activeworkspace", "-j"],
+                timeout=2, text=True,
+            ))
+            return ("hyprland", int(data["id"]))
+        except Exception:
+            pass
+
+    if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+        try:
+            for ws in json.loads(subprocess.check_output(
+                ["swaymsg", "-t", "get_workspaces"],
+                timeout=2, text=True,
+            )):
+                if ws.get("focused"):
+                    return ("sway", int(ws["num"]))
+        except Exception:
+            pass
+
+    if shutil.which("i3-msg"):
+        try:
+            for ws in json.loads(subprocess.check_output(
+                ["i3-msg", "-t", "get_workspaces"],
+                timeout=2, text=True,
+            )):
+                if ws.get("focused"):
+                    return ("i3", int(ws["num"]))
+        except Exception:
+            pass
+
+    if shutil.which("xprop"):
+        try:
+            line = subprocess.check_output(
+                ["xprop", "-root", "_NET_CURRENT_DESKTOP"],
+                timeout=2, stderr=subprocess.DEVNULL, text=True,
+            )
+            return ("ewmh", int(line.split("=")[-1].strip()))
+        except Exception:
+            pass
+
+    if shutil.which("wmctrl"):
+        try:
+            for line in subprocess.check_output(
+                ["wmctrl", "-d"], timeout=2, text=True,
+            ).splitlines():
+                if "*" in line:
+                    return ("ewmh", int(line.split()[0].rstrip(":")))
+        except Exception:
+            pass
+    return None
+
+
+def _hyprland_pet_addresses():
+    if not shutil.which("hyprctl"):
+        return []
+    try:
+        clients = json.loads(subprocess.check_output(
+            ["hyprctl", "clients", "-j"], timeout=2, text=True,
+        ))
+    except Exception:
+        return []
+    pid = os.getpid()
+    addrs = []
+    for c in clients:
+        cls = (c.get("class") or "").lower()
+        if c.get("pid") == pid or cls in _PET_WM_CLASSES:
+            addr = c.get("address", "")
+            if addr:
+                addrs.append(addr if addr.startswith("0x") else f"0x{addr}")
+    return addrs
+
+
+def move_to_workspace(widget, ws_info):
+    """Move overlay window onto the active workspace."""
+    if ws_info is None:
+        return
+    backend, ws_id = ws_info
+    xid = _widget_xid(widget)
+
+    if backend == "hyprland":
+        for addr in _hyprland_pet_addresses():
+            _run_quiet([
+                "hyprctl", "dispatch",
+                "movetoworkspacesilent", f"{ws_id},address:{addr}",
+            ])
+        return
+
+    if backend == "sway" and shutil.which("swaymsg"):
+        if xid > 0:
+            _run_quiet(["swaymsg", f"[con_id={xid}] move workspace number {ws_id}"])
+        return
+
+    if backend == "i3" and shutil.which("i3-msg"):
+        if xid > 0:
+            _run_quiet(["i3-msg", f"[id={xid}] move workspace number {ws_id}"])
+        return
+
+    if xid <= 0:
+        return
+
+    if shutil.which("wmctrl"):
+        _run_quiet(["wmctrl", "-i", "-r", str(xid), "-t", str(ws_id)])
+
+    if shutil.which("xprop"):
+        _run_quiet([
+            "xprop", "-id", str(xid),
+            "-f", "_NET_WM_DESKTOP", "32c",
+            "-set", "_NET_WM_DESKTOP", str(ws_id),
+        ])
+
+
+class WorkspaceFollower:
+    """Moves the cat (and panel) to whichever workspace you switch to."""
+
+    def __init__(self, pet):
+        self.pet = pet
+        self._last = None
+
+    def sync(self, force=False):
+        ws = get_active_workspace()
+        if ws is None:
+            return
+        if not force and ws == self._last:
+            return
+        self._last = ws
+        apply_overlay_props(self.pet)
+        move_to_workspace(self.pet, ws)
+        self.pet.raise_()
+        p = self.pet._safe_panel()
+        if p is not None and p.isVisible():
+            apply_overlay_props(p)
+            move_to_workspace(p, ws)
+            p.raise_()
+
+
 def find_cmd(*names):
     for n in names:
         if shutil.which(n):
@@ -200,6 +447,526 @@ def get_top_procs(n=6):
     return by_cpu, by_ram
 
 
+def get_disk_usage():
+    try:
+        return psutil.disk_usage("/").percent
+    except Exception:
+        return None
+
+
+def get_top_cpu_proc():
+    """Return (name, pid, cpu%) for the busiest user process."""
+    for p in psutil.process_iter(["pid", "name", "cpu_percent"]):
+        try:
+            p.cpu_percent(None)
+        except Exception:
+            pass
+    best = None
+    for p in psutil.process_iter(["pid", "name", "cpu_percent"]):
+        try:
+            info = p.info
+            pid = info.get("pid") or 0
+            if pid <= 1:
+                continue
+            cpu = info.get("cpu_percent") or 0
+            if best is None or cpu > best[2]:
+                best = (info.get("name") or "?", pid, cpu)
+        except Exception:
+            continue
+    return best or ("—", 0, 0.0)
+
+
+def stat_color(value, warn=70, crit=85):
+    if value >= crit:
+        return QColor(255, 80, 80)
+    if value >= warn:
+        return QColor(255, 200, 60)
+    return QColor(120, 220, 140)
+
+
+def media_toggle():
+    if shutil.which("playerctl"):
+        try:
+            subprocess.Popen(
+                ["playerctl", "play-pause"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def get_top_ram_proc():
+    for p in psutil.process_iter(["pid", "name", "memory_percent"]):
+        try:
+            p.cpu_percent(None)
+        except Exception:
+            pass
+    best = None
+    for p in psutil.process_iter(["pid", "name", "memory_percent"]):
+        try:
+            info = p.info
+            pid = info.get("pid") or 0
+            if pid <= 1:
+                continue
+            ram = info.get("memory_percent") or 0
+            if best is None or ram > best[2]:
+                best = (info.get("name") or "?", pid, ram)
+        except Exception:
+            continue
+    return best or ("—", 0, 0.0)
+
+
+def lock_screen():
+    for cmd in (
+        ["loginctl", "lock-session"],
+        ["hyprlock"],
+        ["swaylock"],
+        ["xdg-screensaver", "lock"],
+    ):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def toggle_mute():
+    if shutil.which("pactl"):
+        try:
+            subprocess.run(
+                ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            return True
+        except Exception:
+            pass
+    if shutil.which("pamixer"):
+        try:
+            subprocess.run(
+                ["pamixer", "-t"], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False,
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def fmt_rate(bps):
+    if bps >= 1_000_000:
+        return f"{bps / 1_000_000:.1f} MB/s"
+    if bps >= 1_000:
+        return f"{bps / 1_000:.0f} KB/s"
+    return f"{bps:.0f} B/s"
+
+
+def launch_by_name(name):
+    aliases = {
+        "terminal": launch_terminal, "term": launch_terminal,
+        "files": launch_files, "file": launch_files,
+        "browser": launch_browser, "web": launch_browser,
+    }
+    key = name.lower().strip()
+    if key in aliases:
+        return aliases[key]()
+    c = find_cmd(key, f"{key}-browser", f"google-{key}-stable")
+    if c:
+        subprocess.Popen([c], start_new_session=True)
+        return True
+    return False
+
+
+def get_gpu_info():
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                timeout=3, text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+            u, t, mu, mt = [x.strip() for x in out.split(",")]
+            return f"GPU {u}% · {t}°C · VRAM {mu}/{mt} MB"
+        except Exception:
+            pass
+    return None
+
+
+def get_wifi_status():
+    if shutil.which("nmcli"):
+        try:
+            for line in subprocess.check_output(
+                ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"],
+                timeout=2, text=True, stderr=subprocess.DEVNULL,
+            ).splitlines():
+                if line.startswith("yes:"):
+                    parts = line.split(":")
+                    ssid = parts[1] or "connected"
+                    sig = parts[2] if len(parts) > 2 else "?"
+                    return f"WiFi: {ssid} ({sig}%)"
+        except Exception:
+            pass
+    return None
+
+
+def get_volume():
+    if shutil.which("pactl"):
+        try:
+            for line in subprocess.check_output(
+                ["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
+                timeout=2, text=True, stderr=subprocess.DEVNULL,
+            ).splitlines():
+                if "%" in line:
+                    return int(line.split("%")[0].split()[-1])
+        except Exception:
+            pass
+    if shutil.which("pamixer"):
+        try:
+            out = subprocess.check_output(
+                ["pamixer", "--get-volume"], timeout=2,
+                text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+            return int(float(out))
+        except Exception:
+            pass
+    return None
+
+
+def set_volume(pct):
+    pct = max(0, min(100, int(pct)))
+    if shutil.which("pactl"):
+        try:
+            subprocess.run(
+                ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            return True
+        except Exception:
+            pass
+    if shutil.which("pamixer"):
+        try:
+            subprocess.run(
+                ["pamixer", "--set-volume", str(pct)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def get_brightness():
+    if shutil.which("brightnessctl"):
+        try:
+            cur = subprocess.check_output(
+                ["brightnessctl", "g", "-m"], timeout=2,
+                text=True, stderr=subprocess.DEVNULL,
+            ).strip().split(",")
+            if len(cur) >= 4:
+                return int(100 * int(cur[2]) / max(1, int(cur[3])))
+        except Exception:
+            pass
+    return None
+
+
+def set_brightness(pct):
+    pct = max(5, min(100, int(pct)))
+    if shutil.which("brightnessctl"):
+        try:
+            subprocess.run(
+                ["brightnessctl", "set", f"{pct}%"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def fetch_weather(city=""):
+    if not shutil.which("curl"):
+        return None
+    try:
+        loc = city.strip().replace(" ", "+") if city else ""
+        url = f"https://wttr.in/{loc}?format=3" if loc else "https://wttr.in/?format=3"
+        return subprocess.check_output(
+            ["curl", "-sf", "--max-time", "5", url],
+            timeout=6, text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return None
+
+
+def suspend_system():
+    if shutil.which("systemctl"):
+        try:
+            subprocess.Popen(
+                ["systemctl", "suspend"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+class ClipboardTracker:
+    def __init__(self, limit=10):
+        self.limit = limit
+        self.history = []
+        self._last = ""
+
+    def poll(self):
+        try:
+            text = QApplication.clipboard().text()
+        except Exception:
+            return
+        if not text or text == self._last:
+            return
+        self._last = text
+        snippet = text[:240].replace("\n", " ")
+        if snippet in self.history:
+            self.history.remove(snippet)
+        self.history.insert(0, snippet)
+        self.history = self.history[:self.limit]
+
+
+class ProcessWatcher:
+    def __init__(self):
+        self.names = []
+        self._active = set()
+
+    def set_names(self, names):
+        self.names = [n.lower() for n in names if n.strip()]
+
+    def check(self, pet):
+        if not self.names or pet.util.get("dnd", False):
+            return
+        running = set()
+        for proc in psutil.process_iter(["name"]):
+            try:
+                running.add((proc.info.get("name") or "").lower())
+            except Exception:
+                continue
+        for name in self.names:
+            if name in running and name not in self._active:
+                notify("Process Watch", f"{name} started")
+                pet.say_raw(f"Meow! {name} is running.", 45)
+            elif name not in running and name in self._active:
+                notify("Process Watch", f"{name} stopped")
+        self._active = {n for n in self.names if n in running}
+
+
+class SystemBrain:
+    """Tracks trends, network, and generates actionable insights."""
+
+    HIST_LEN = 40
+
+    def __init__(self):
+        self.cpu_hist = []
+        self.ram_hist = []
+        self._net_snap = None
+        self._net_time = None
+        self.net_down = 0.0
+        self.net_up = 0.0
+        self.load_avg = None
+        self.swap_pct = None
+        self.uptime_h = 0.0
+        self.top_ram_name = "—"
+        self.top_ram_pid = 0
+        self.top_ram_pct = 0.0
+        self.insight = "Watching your system…"
+        self.insight_level = "ok"
+        self._prev_cpu_hog = None
+        self._work_start = time.time()
+        self._last_break_nudge = 0.0
+        self.gpu_line = None
+        self.wifi_line = None
+        self.weather = None
+        self.volume = None
+        self.brightness = None
+        self._weather_at = 0.0
+
+    def tick(self, pet):
+        self.cpu_hist.append(pet.cpu)
+        self.ram_hist.append(pet.ram)
+        if len(self.cpu_hist) > self.HIST_LEN:
+            self.cpu_hist.pop(0)
+            self.ram_hist.pop(0)
+
+        try:
+            self.load_avg = os.getloadavg()
+        except Exception:
+            self.load_avg = None
+        try:
+            sw = psutil.swap_memory()
+            self.swap_pct = sw.percent
+        except Exception:
+            self.swap_pct = None
+        try:
+            self.uptime_h = (time.time() - psutil.boot_time()) / 3600
+        except Exception:
+            self.uptime_h = 0.0
+
+        try:
+            io = psutil.net_io_counters()
+            now = time.time()
+            if self._net_snap and self._net_time:
+                dt = max(0.5, now - self._net_time)
+                self.net_down = max(0, (io.bytes_recv - self._net_snap.bytes_recv) / dt)
+                self.net_up = max(0, (io.bytes_sent - self._net_snap.bytes_sent) / dt)
+            self._net_snap = io
+            self._net_time = now
+        except Exception:
+            pass
+
+        name, pid, pct = get_top_ram_proc()
+        self.top_ram_name = name
+        self.top_ram_pid = pid
+        self.top_ram_pct = pct
+
+        self.gpu_line = get_gpu_info()
+        self.wifi_line = get_wifi_status()
+        self.volume = get_volume()
+        self.brightness = get_brightness()
+        if time.time() - self._weather_at > 900:
+            self._weather_at = time.time()
+            city = pet.util.get("weather_city", "")
+
+            def _bg():
+                w = fetch_weather(city)
+                if w:
+                    pet.brain.weather = w
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._compute_insight(pet)
+        self._check_work_break(pet)
+        pet.watcher.set_names(pet.util.get("process_watch", []))
+        pet.watcher.check(pet)
+
+    def _compute_insight(self, pet):
+        tips = []
+        cpu_avg = sum(self.cpu_hist[-8:]) / max(1, len(self.cpu_hist[-8:]))
+        ram_avg = sum(self.ram_hist[-8:]) / max(1, len(self.ram_hist[-8:]))
+
+        if pet.cpu >= pet.util.get("cpu_alert", 90) - 5:
+            tips.append((
+                "warn",
+                f"{pet.top_cpu_name} is hammering CPU ({pet.top_cpu_pct:.0f}%). "
+                "Kill hog or close heavy tabs.",
+            ))
+        elif cpu_avg > 65 and len(self.cpu_hist) >= 6:
+            rising = self.cpu_hist[-1] > self.cpu_hist[-6]
+            if rising:
+                tips.append((
+                    "warn",
+                    f"CPU climbing (avg {cpu_avg:.0f}%). "
+                    f"Watch {pet.top_cpu_name}.",
+                ))
+
+        if pet.ram >= pet.util.get("ram_alert", 92) - 5:
+            tips.append((
+                "warn",
+                f"RAM tight — {self.top_ram_name} uses {self.top_ram_pct:.0f}%. "
+                "Close unused apps.",
+            ))
+        elif self.swap_pct and self.swap_pct > 40:
+            tips.append((
+                "warn",
+                f"Swap {self.swap_pct:.0f}% — system is memory-starved.",
+            ))
+
+        if pet.temp and pet.temp >= pet.util.get("temp_alert", 85) - 5:
+            tips.append(("warn", f"CPU hot ({pet.temp:.0f}°C). Check fans/load."))
+
+        if pet.disk and pet.disk >= pet.util.get("disk_alert", 90) - 5:
+            tips.append((
+                "warn",
+                f"Disk {pet.disk:.0f}% full. Run: du -sh ~/* | sort -h",
+            ))
+
+        if pet.battery is not None and not pet.battery_plug:
+            if pet.battery <= pet.util.get("battery_alert", 15) + 5:
+                tips.append(("warn", f"Battery {pet.battery:.0f}% — plug in soon."))
+
+        if self._prev_cpu_hog and self._prev_cpu_hog != pet.top_cpu_name:
+            if pet.top_cpu_pct > 25:
+                tips.append((
+                    "info",
+                    f"New CPU hog: {pet.top_cpu_name} ({pet.top_cpu_pct:.0f}%).",
+                ))
+        self._prev_cpu_hog = pet.top_cpu_name
+
+        if pet.activity.started and pet.recent_keys > 8:
+            tips.append(("info", "You're on a roll — stay hydrated."))
+
+        if not tips:
+            if cpu_avg < 25 and ram_avg < 60:
+                self.insight = "System healthy. Smooth sailing."
+                self.insight_level = "ok"
+            else:
+                self.insight = (
+                    f"Load OK — CPU ~{cpu_avg:.0f}%, RAM ~{ram_avg:.0f}%."
+                )
+                self.insight_level = "ok"
+            return
+
+        level, msg = tips[0]
+        self.insight = msg
+        self.insight_level = level
+
+    def _check_work_break(self, pet):
+        if pet.util.get("dnd", False) or not pet.util.get("smart_tips", True):
+            return
+        mins = pet.util.get("break_reminder_min", 90)
+        elapsed = (time.time() - self._work_start) / 60
+        if elapsed < mins:
+            return
+        if time.time() - self._last_break_nudge < mins * 60:
+            return
+        if pet.activity.started and pet.recent_keys < 3:
+            return
+        self._last_break_nudge = time.time()
+        self._work_start = time.time()
+        notify("Break time?", f"You've been active ~{mins:.0f}m. Stretch!")
+        if pet.state not in (pet.S_TALK,):
+            pet.say_raw(f"Mrrp! {mins:.0f}m straight — stretch break?", 50)
+
+    def detail_line(self):
+        parts = []
+        if self.net_down or self.net_up:
+            parts.append(f"↓{fmt_rate(self.net_down)} ↑{fmt_rate(self.net_up)}")
+        if self.load_avg:
+            parts.append(f"load {self.load_avg[0]:.2f}")
+        if self.uptime_h:
+            parts.append(f"up {self.uptime_h:.1f}h")
+        if self.swap_pct is not None:
+            parts.append(f"swap {self.swap_pct:.0f}%")
+        return "  ·  ".join(parts) if parts else ""
+
+    def trend_summary(self, pet):
+        if len(self.cpu_hist) < 4:
+            return "Still gathering data…"
+        cpu_d = self.cpu_hist[-1] - self.cpu_hist[-4]
+        ram_d = self.ram_hist[-1] - self.ram_hist[-4]
+        arrow = lambda d: "↑" if d > 5 else "↓" if d < -5 else "→"
+        return (
+            f"Trends: CPU {arrow(cpu_d)} RAM {arrow(ram_d)} · "
+            f"hog {pet.top_cpu_name} · RAM hog {self.top_ram_name}"
+        )
+
+
 # ═══════════════════════════════════════════════════════════════
 #  ACTIVITY MONITOR
 # ═══════════════════════════════════════════════════════════════
@@ -241,6 +1008,37 @@ class ActivityMonitor:
             k, m = self.key_count, self.mouse_count
             self.key_count = self.mouse_count = 0
             return k, m, time.time() - self.last_activity
+
+
+class QuitHotkey:
+    """Global shortcut to quit: Super+C (Ctrl+Shift+C fallback)."""
+
+    def __init__(self, callback):
+        self._callback = callback
+        self._listener = None
+        if not HAS_PYNPUT:
+            return
+        try:
+            self._listener = pynput_keyboard.GlobalHotKeys({
+                "<cmd>+c": self._fire,
+                "<ctrl>+<shift>+c": self._fire,
+            })
+            self._listener.daemon = True
+            self._listener.start()
+        except Exception:
+            self._listener = None
+
+    def _fire(self):
+        QTimer.singleShot(0, self._callback)
+
+    def stop(self):
+        if self._listener is None:
+            return
+        try:
+            self._listener.stop()
+        except Exception:
+            pass
+        self._listener = None
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -323,12 +1121,8 @@ class CatStats:
         return self.gain_xp(4)
 
     def decay(self):
-        self.hunger = min(100, self.hunger + 0.4)
-        self.energy = max(0, self.energy - 0.2)
-        if self.hunger > 70:
-            self.happiness = max(0, self.happiness - 0.3)
-        if self.energy < 15:
-            self.happiness = max(0, self.happiness - 0.2)
+        self.hunger = min(100, self.hunger + 0.12)
+        self.energy = max(0, self.energy - 0.06)
         self._c()
 
     def rest(self):
@@ -427,6 +1221,643 @@ class StatusDialog(QDialog):
         lay.addWidget(hist)
 
 
+PANEL_STYLE = f"""
+    QWidget#CatPanel {{
+        background: {UI['bg']};
+        border: 1px solid {UI['rule']};
+        border-radius: 10px;
+    }}
+    QLabel {{ color: {UI['text']}; font-size: 12px; }}
+    QFrame#header_bar {{
+        background: transparent;
+        border-bottom: 1px solid {UI['rule']};
+    }}
+    QLabel#header {{
+        font-size: 14px; font-weight: 700; color: {UI['heading']};
+        padding: 2px 0; background: transparent;
+    }}
+    QLabel#subtitle {{ color: {UI['muted']}; font-size: 11px; }}
+    QLabel#chip {{
+        background: {UI['surface']}; color: {UI['text']};
+        border: 1px solid {UI['rule']}; border-radius: 6px;
+        padding: 3px 8px; font-size: 10px; font-weight: 600;
+    }}
+    QLabel#chip_warn {{
+        background: {UI['surface']}; color: {UI['accent']};
+        border: 1px solid {UI['accent']}; border-radius: 6px;
+        padding: 3px 8px; font-size: 10px; font-weight: 600;
+    }}
+    QFrame#insight_card {{
+        background: {UI['surface']};
+        border: 1px solid {UI['rule']};
+        border-left: 3px solid {UI['link']};
+        border-radius: 8px;
+    }}
+    QLabel#section {{
+        color: {UI['muted']}; font-size: 10px; font-weight: 700;
+        letter-spacing: 0.5px; padding-top: 4px;
+    }}
+    QPushButton {{
+        background: {UI['surface']}; color: {UI['heading']};
+        border: 1px solid {UI['rule']}; border-radius: 8px;
+        padding: 8px 12px; font-size: 11px; font-weight: 500;
+    }}
+    QPushButton:hover {{ border-color: {UI['ghost']}; }}
+    QPushButton:pressed {{ background: {UI['inset']}; }}
+    QPushButton#close_btn {{
+        background: transparent; color: {UI['muted']};
+        border: 1px solid {UI['rule']}; border-radius: 6px;
+        padding: 0; font-size: 14px;
+        min-width: 24px; max-width: 24px; min-height: 24px; max-height: 24px;
+    }}
+    QPushButton#close_btn:hover {{ color: {UI['heading']}; border-color: {UI['ghost']}; }}
+    QPushButton[btn="primary"], QPushButton[btn="accent"] {{
+        background: {UI['heading']}; color: {UI['bg']};
+        border: 1px solid {UI['heading']}; font-weight: 600;
+    }}
+    QPushButton[btn="primary"]:hover, QPushButton[btn="accent"]:hover {{
+        background: {UI['text']}; border-color: {UI['text']};
+    }}
+    QPushButton[btn="ghost"] {{
+        background: transparent; color: {UI['muted']};
+    }}
+    QPushButton[btn="ghost"]:hover {{
+        color: {UI['heading']}; background: {UI['surface']};
+    }}
+    QPushButton[btn="danger"] {{
+        background: transparent; color: {UI['bad']};
+        border-color: {UI['bad']};
+    }}
+    QPushButton[btn="toggle"]:checked {{
+        background: {UI['surface']}; border-color: {UI['good']};
+        color: {UI['good']};
+    }}
+    QProgressBar {{
+        background: {UI['inset']}; border: none; border-radius: 4px;
+        height: 10px; text-align: center; color: {UI['muted']}; font-size: 9px;
+    }}
+    QLineEdit#cmd, QTextEdit#notes, QLineEdit {{
+        background: {UI['inset']}; color: {UI['text']};
+        border: 1px solid {UI['border']}; border-radius: 8px;
+        padding: 8px 10px; font-size: 12px;
+        selection-background-color: {UI['surface']};
+    }}
+    QLineEdit#cmd:focus, QTextEdit#notes:focus {{ border-color: {UI['link']}; }}
+    QTabWidget::pane {{
+        border: 1px solid {UI['rule']}; border-radius: 8px;
+        background: {UI['surface']}; top: -1px;
+    }}
+    QTabBar::tab {{
+        background: {UI['bg']}; color: {UI['muted']};
+        padding: 8px 14px; margin-right: 2px;
+        border-top-left-radius: 6px; border-top-right-radius: 6px;
+        font-weight: 600; font-size: 11px;
+    }}
+    QTabBar::tab:selected {{
+        background: {UI['surface']}; color: {UI['heading']};
+        border-bottom: 2px solid {UI['accent']};
+    }}
+    QTabBar::tab:hover:!selected {{ color: {UI['text']}; }}
+    QGroupBox {{
+        color: {UI['muted']}; border: 1px solid {UI['rule']};
+        border-radius: 8px; margin-top: 8px; padding-top: 14px;
+        font-weight: 600; font-size: 11px;
+    }}
+    QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; }}
+    QListWidget {{
+        background: {UI['inset']}; color: {UI['text']};
+        border: 1px solid {UI['border']}; border-radius: 8px;
+        font-size: 10px; padding: 2px;
+    }}
+    QListWidget::item {{ padding: 5px 6px; border-radius: 4px; }}
+    QListWidget::item:hover {{ background: {UI['surface']}; }}
+    QListWidget::item:selected {{ background: {UI['border']}; color: {UI['heading']}; }}
+    QSlider::groove:horizontal {{
+        height: 6px; background: {UI['inset']}; border-radius: 3px;
+    }}
+    QSlider::handle:horizontal {{
+        background: {UI['heading']}; width: 14px; margin: -4px 0;
+        border-radius: 7px; border: 1px solid {UI['rule']};
+    }}
+    QScrollArea {{ border: none; background: transparent; }}
+    QScrollBar:vertical {{ background: {UI['bg']}; width: 8px; }}
+    QScrollBar::handle:vertical {{
+        background: #484848; border-radius: 4px; min-height: 20px;
+    }}
+    QScrollBar::handle:vertical:hover {{ background: #626262; }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+"""
+
+
+def _panel_btn(text, fn, kind="ghost"):
+    b = QPushButton(text)
+    b.setProperty("btn", kind)
+    b.setCursor(Qt.PointingHandCursor)
+    b.clicked.connect(fn)
+    return b
+
+
+def _repolish(widget):
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
+
+
+class CatPanel(QWidget):
+    """Everything lives here — left-click the cat to open."""
+
+    def __init__(self, pet):
+        super().__init__(
+            pet,
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint,
+        )
+        self.pet = pet
+        self.setObjectName("CatPanel")
+        self.setFixedWidth(PANEL_WIDTH)
+        self._apply_max_height()
+        self.setStyleSheet(PANEL_STYLE)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, False)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        header_bar = QFrame()
+        header_bar.setObjectName("header_bar")
+        hb = QHBoxLayout(header_bar)
+        hb.setContentsMargins(0, 0, 0, 8)
+        hb.setSpacing(6)
+        self.header = QLabel("Desktop Cat")
+        self.header.setObjectName("header")
+        hb.addWidget(self.header, 1)
+        close_btn = QPushButton("×")
+        close_btn.setObjectName("close_btn")
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.clicked.connect(self.hide)
+        hb.addWidget(close_btn, 0, Qt.AlignVCenter)
+        lay.addWidget(header_bar)
+
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        self.chip_cpu = QLabel()
+        self.chip_cpu.setObjectName("chip")
+        self.chip_ram = QLabel()
+        self.chip_ram.setObjectName("chip")
+        self.chip_extra = QLabel()
+        self.chip_extra.setObjectName("chip")
+        for c in (self.chip_cpu, self.chip_ram, self.chip_extra):
+            chips.addWidget(c)
+        chips.addStretch()
+        lay.addLayout(chips)
+
+        self.cmd = QLineEdit()
+        self.cmd.setObjectName("cmd")
+        self.cmd.setPlaceholderText("command…  (help)")
+        self.cmd.returnPressed.connect(self._run_cmd)
+        lay.addWidget(self.cmd)
+
+        self.tabs = QTabWidget()
+        self.tabs.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        lay.addWidget(self.tabs, 1)
+
+        # ── Dashboard ──
+        dash_scroll = QScrollArea()
+        dash_scroll.setWidgetResizable(True)
+        dash = QWidget()
+        dl = QVBoxLayout(dash)
+        dl.setSpacing(8)
+
+        self.insight_card = QFrame()
+        self.insight_card.setObjectName("insight_card")
+        cl = QVBoxLayout(self.insight_card)
+        self.insight = QLabel()
+        self.insight.setWordWrap(True)
+        cl.addWidget(self.insight)
+        dl.addWidget(self.insight_card)
+
+        self.extra = QLabel()
+        self.extra.setObjectName("subtitle")
+        self.extra.setWordWrap(True)
+        dl.addWidget(self.extra)
+
+        stats = QGroupBox("Live Stats")
+        gl = QGridLayout(stats)
+        gl.setSpacing(8)
+        self.bars = {}
+        self.stat_labels = {}
+        for i, key in enumerate(("cpu", "ram", "temp", "disk", "battery")):
+            lbl = QLabel(key.upper())
+            gl.addWidget(lbl, i, 0)
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setTextVisible(True)
+            gl.addWidget(bar, i, 1)
+            self.bars[key] = bar
+            self.stat_labels[key] = lbl
+        dl.addWidget(stats)
+
+        self.hog = QLabel()
+        self.hog.setObjectName("chip_warn")
+        dl.addWidget(self.hog)
+        self.ram_hog = QLabel()
+        self.ram_hog.setObjectName("chip_warn")
+        dl.addWidget(self.ram_hog)
+        self.timer_lbl = QLabel()
+        self.timer_lbl.setObjectName("subtitle")
+        dl.addWidget(self.timer_lbl)
+
+        qa_lbl = QLabel("Actions")
+        qa_lbl.setObjectName("section")
+        dl.addWidget(qa_lbl)
+        dl.addWidget(self._btn_grid([
+            ("Copy report", pet.copy_system_report, "ghost"),
+            ("Kill CPU", pet.kill_top_cpu, "danger"),
+            ("Media", pet.toggle_media, "ghost"),
+            ("Processes", pet.open_top_procs, "ghost"),
+            ("Focus 25m", lambda: pet.start_focus(25, "focus"), "primary"),
+            ("Insight", pet.show_insight, "ghost"),
+            ("Lock", pet.lock_session, "ghost"),
+            ("Mute", pet.toggle_mute_audio, "ghost"),
+            ("Kill RAM", pet.kill_top_ram, "danger"),
+        ]))
+        dl.addStretch()
+        dash_scroll.setWidget(dash)
+        self.tabs.addTab(dash_scroll, "Dash")
+
+        # ── Tools ──
+        tools_scroll = QScrollArea()
+        tools_scroll.setWidgetResizable(True)
+        ext = QWidget()
+        el = QVBoxLayout(ext)
+        el.setSpacing(8)
+
+        self.dnd_btn = _panel_btn("DND off", pet.toggle_dnd, "ghost")
+        el.addWidget(self.dnd_btn)
+
+        self.weather_lbl = QLabel("Weather…")
+        self.weather_lbl.setWordWrap(True)
+        el.addWidget(self.weather_lbl)
+        el.addWidget(_panel_btn("Refresh weather", pet.refresh_weather, "ghost"))
+
+        self.gpu_lbl = QLabel()
+        self.wifi_lbl = QLabel()
+        el.addWidget(self.gpu_lbl)
+        el.addWidget(self.wifi_lbl)
+
+        vol_lbl = QLabel("Volume")
+        vol_lbl.setObjectName("section")
+        el.addWidget(vol_lbl)
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.valueChanged.connect(pet.set_volume_pct)
+        el.addWidget(self.vol_slider)
+
+        brit = QHBoxLayout()
+        brit.addWidget(_panel_btn("Brighter", pet.brightness_up, "ghost"))
+        brit.addWidget(_panel_btn("Dimmer", pet.brightness_down, "ghost"))
+        self.bright_lbl = QLabel()
+        self.bright_lbl.setObjectName("subtitle")
+        brit.addWidget(self.bright_lbl)
+        el.addLayout(brit)
+
+        watch_lbl = QLabel("Process watch")
+        watch_lbl.setObjectName("section")
+        el.addWidget(watch_lbl)
+        wr = QHBoxLayout()
+        self.watch_in = QLineEdit()
+        self.watch_in.setPlaceholderText("process name…")
+        wr.addWidget(self.watch_in)
+        wr.addWidget(_panel_btn("Add", self._add_watch, "primary"))
+        el.addLayout(wr)
+        self.watch_lbl = QLabel()
+        self.watch_lbl.setObjectName("subtitle")
+        self.watch_lbl.setWordWrap(True)
+        el.addWidget(self.watch_lbl)
+
+        el.addWidget(self._btn_grid([
+            ("Suspend", pet.suspend_pc, "ghost"),
+            ("WiFi", pet.show_wifi, "ghost"),
+            ("GPU", pet.show_gpu, "ghost"),
+        ]))
+        el.addStretch()
+        tools_scroll.setWidget(ext)
+        self.tabs.addTab(tools_scroll, "Tools")
+
+        # ── Clipboard ──
+        clip_scroll = QScrollArea()
+        clip_scroll.setWidgetResizable(True)
+        clip = QWidget()
+        cl = QVBoxLayout(clip)
+        cl.setSpacing(8)
+        clip_hint = QLabel("Click to copy back to clipboard")
+        clip_hint.setObjectName("subtitle")
+        cl.addWidget(clip_hint)
+        self.clip_list = QListWidget()
+        self.clip_list.itemClicked.connect(self._paste_clip)
+        cl.addWidget(self.clip_list, 1)
+        cl.addStretch()
+        clip_scroll.setWidget(clip)
+        self.tabs.addTab(clip_scroll, "Clipboard")
+
+        # ── Notes ──
+        self.notes_edit = QTextEdit()
+        self.notes_edit.setObjectName("notes")
+        self.notes_edit.setPlaceholderText("Notes…")
+        try:
+            if NOTES_PATH.exists():
+                self.notes_edit.setPlainText(NOTES_PATH.read_text())
+        except Exception:
+            pass
+        self.notes_edit.textChanged.connect(self._schedule_notes_save)
+        self.tabs.addTab(self.notes_edit, "Notes")
+
+        # ── More (former right-click menu) ──
+        more_scroll = QScrollArea()
+        more_scroll.setWidgetResizable(True)
+        more = QWidget()
+        ml = QVBoxLayout(more)
+        ml.setSpacing(6)
+
+        def _section(title):
+            lb = QLabel(title)
+            lb.setObjectName("section")
+            ml.addWidget(lb)
+
+        _section("Focus")
+        ml.addWidget(self._btn_grid([
+            ("25 min", lambda: pet.start_focus(25, "focus"), "primary"),
+            ("5 min break", lambda: pet.start_focus(5, "break"), "ghost"),
+            ("Custom", pet.open_custom_focus, "ghost"),
+            ("Stop", pet.stop_focus, "ghost"),
+        ]))
+
+        _section("Launch")
+        ml.addWidget(self._btn_grid([
+            ("Terminal", launch_terminal, "ghost"),
+            ("Files", launch_files, "ghost"),
+            ("Browser", launch_browser, "ghost"),
+        ]))
+
+        _section("Cat")
+        ml.addWidget(self._btn_grid([
+            ("Talk", pet.open_talk, "ghost"),
+            ("Feed", pet.feed, "ghost"),
+            ("Status", pet.open_status, "ghost"),
+            ("Rename", pet.rename, "ghost"),
+            ("Size", pet.open_size, "ghost"),
+            ("Reset pos", pet.reset_position, "ghost"),
+        ]))
+
+        _section("Settings")
+        toggles = QHBoxLayout()
+        self.hud_btn = QPushButton("HUD")
+        self.hud_btn.setProperty("btn", "toggle")
+        self.hud_btn.setCheckable(True)
+        self.hud_btn.toggled.connect(lambda v: pet._set_util("hud", v))
+        self.alert_btn = QPushButton("Alerts")
+        self.alert_btn.setProperty("btn", "toggle")
+        self.alert_btn.setCheckable(True)
+        self.alert_btn.toggled.connect(lambda v: pet._set_util("alerts", v))
+        toggles.addWidget(self.hud_btn)
+        toggles.addWidget(self.alert_btn)
+        ml.addLayout(toggles)
+        ml.addWidget(self._btn_grid([
+            ("Switch edge", pet._switch_edge, "ghost"),
+            ("Reminder", pet.open_reminder, "ghost"),
+        ]))
+
+        ml.addWidget(_panel_btn("Quit", pet.shutdown, "danger"))
+        ml.addStretch()
+        more_scroll.setWidget(more)
+        self.tabs.addTab(more_scroll, "More")
+
+        self._notes_timer = QTimer(self)
+        self._notes_timer.setSingleShot(True)
+        self._notes_timer.timeout.connect(self._save_notes)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+
+    def _btn_grid(self, specs):
+        """2-column button grid from (label, callback, kind) tuples."""
+        w = QWidget()
+        g = QGridLayout(w)
+        g.setSpacing(6)
+        for i, (label, fn, kind) in enumerate(specs):
+            g.addWidget(_panel_btn(label, fn, kind), i // 2, i % 2)
+        return w
+
+    def _apply_max_height(self):
+        area = work_area()
+        self.setMaximumHeight(min(PANEL_MAX_HEIGHT, area.height() - 48))
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(e)
+
+    def _run_cmd(self):
+        text = self.cmd.text().strip()
+        if text:
+            self.pet.exec_command(text)
+        self.cmd.clear()
+
+    def _schedule_notes_save(self):
+        self._notes_timer.start(600)
+
+    def _save_notes(self):
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            NOTES_PATH.write_text(self.notes_edit.toPlainText())
+        except Exception:
+            pass
+
+    def _paste_clip(self, item):
+        idx = self.clip_list.row(item)
+        hist = self.pet.clipboard.history
+        if 0 <= idx < len(hist):
+            self.pet.paste_clip(hist[idx])
+
+    def _add_watch(self):
+        name = self.watch_in.text().strip()
+        if name:
+            self.pet.add_process_watch(name)
+            self.watch_in.clear()
+
+    def refresh(self):
+        p = self.pet
+        b = p.brain
+        dnd = p.util.get("dnd", False)
+        mode = " · DND" if dnd else ""
+        self.header.setText(f"{p.stats.name}{mode}")
+        self.chip_cpu.setText(f"CPU {p.cpu:.0f}%")
+        self.chip_ram.setText(f"RAM {p.ram:.0f}%")
+        chip3 = b.detail_line() or (f"Lv.{p.stats.level}" if not p.focus_active else "")
+        if p.focus_active:
+            mm, ss = divmod(max(0, p.focus_secs), 60)
+            label = "Focus" if p.focus_mode == "focus" else "Break"
+            chip3 = f"{label} {mm:02d}:{ss:02d}"
+        self.chip_extra.setText(chip3[:28] if chip3 else "—")
+        cpu_hi = p.cpu >= p.util.get("cpu_alert", 90) - 15
+        ram_hi = p.ram >= p.util.get("ram_alert", 92) - 15
+        self.chip_cpu.setObjectName("chip_warn" if cpu_hi else "chip")
+        self.chip_ram.setObjectName("chip_warn" if ram_hi else "chip")
+        _repolish(self.chip_cpu)
+        _repolish(self.chip_ram)
+
+        extra = b.detail_line()
+        if extra:
+            self.extra.setText(extra)
+            self.extra.show()
+        else:
+            self.extra.hide()
+
+        lvl = b.insight_level
+        accent = {
+            "ok": UI["good"], "warn": UI["accent"], "info": UI["link"],
+        }.get(lvl, UI["text"])
+        self.insight.setStyleSheet(
+            f"color: {UI['text']}; font-size: 12px; padding: 6px;")
+        self.insight_card.setStyleSheet(
+            f"QFrame#insight_card {{ background: {UI['surface']}; "
+            f"border-radius: 8px; border: 1px solid {UI['rule']}; "
+            f"border-left: 3px solid {accent}; }}")
+        self.insight.setText(b.insight)
+
+        self._set_bar("cpu", p.cpu, p.util.get("cpu_alert", 90))
+        self._set_bar("ram", p.ram, p.util.get("ram_alert", 92))
+        self._set_bar("temp", p.temp or 0, p.util.get("temp_alert", 85),
+                      visible=p.temp is not None, suffix="°C")
+        self._set_bar("disk", p.disk or 0, p.util.get("disk_alert", 90),
+                      visible=p.disk is not None)
+        bat_vis = p.battery is not None
+        self._set_bar("battery", p.battery or 0, p.util.get("battery_alert", 15),
+                      visible=bat_vis, invert=True)
+
+        if p.top_cpu_pct > 1:
+            self.hog.setText(f"CPU hog: {p.top_cpu_name}  ({p.top_cpu_pct:.0f}%)")
+            self.hog.show()
+        else:
+            self.hog.hide()
+        if b.top_ram_pct > 1:
+            self.ram_hog.setText(f"RAM hog: {b.top_ram_name}  ({b.top_ram_pct:.0f}%)")
+            self.ram_hog.show()
+        else:
+            self.ram_hog.hide()
+        if p.focus_active:
+            mm, ss = divmod(max(0, p.focus_secs), 60)
+            label = "Focus" if p.focus_mode == "focus" else "Break"
+            self.timer_lbl.setText(f"{label}  {mm:02d}:{ss:02d}")
+            self.timer_lbl.show()
+        else:
+            self.timer_lbl.hide()
+
+        self.dnd_btn.setText(f"DND {'on' if dnd else 'off'}")
+        self.dnd_btn.setProperty("btn", "danger" if dnd else "ghost")
+        _repolish(self.dnd_btn)
+        self.hud_btn.blockSignals(True)
+        self.hud_btn.setChecked(p.util.get("hud", False))
+        self.hud_btn.blockSignals(False)
+        self.alert_btn.blockSignals(True)
+        self.alert_btn.setChecked(p.util.get("alerts", True))
+        self.alert_btn.blockSignals(False)
+        self.weather_lbl.setText(b.weather or "Weather unavailable")
+        if b.gpu_line:
+            self.gpu_lbl.setText(b.gpu_line)
+            self.gpu_lbl.show()
+        else:
+            self.gpu_lbl.hide()
+        if b.wifi_line:
+            self.wifi_lbl.setText(b.wifi_line)
+            self.wifi_lbl.show()
+        else:
+            self.wifi_lbl.hide()
+        if b.volume is not None:
+            self.vol_slider.blockSignals(True)
+            self.vol_slider.setValue(b.volume)
+            self.vol_slider.blockSignals(False)
+        if b.brightness is not None:
+            self.bright_lbl.setText(f"Brightness {b.brightness}%")
+
+        hist = p.clipboard.history
+        self.clip_list.clear()
+        if hist:
+            for item in hist:
+                self.clip_list.addItem(item)
+        else:
+            empty = QListWidgetItem("(empty)")
+            empty.setFlags(Qt.NoItemFlags)
+            empty.setForeground(QBrush(QColor(UI["ghost"])))
+            self.clip_list.addItem(empty)
+
+        watches = p.util.get("process_watch", [])
+        self.watch_lbl.setText(
+            "Watching: " + ", ".join(watches) if watches else "No watches set")
+
+    def _set_bar(self, key, val, alert_at, visible=True, suffix="%", invert=False):
+        bar = self.bars[key]
+        lbl = self.stat_labels[key]
+        bar.setVisible(visible)
+        lbl.setVisible(visible)
+        if not visible:
+            return
+        pct = max(0, min(100, int(val)))
+        if invert:
+            bar.setValue(pct)
+            bar.setFormat(f"{pct:.0f}{suffix}")
+            warn = val <= alert_at
+        else:
+            bar.setValue(pct)
+            bar.setFormat(f"{pct:.0f}{suffix}")
+            warn = val >= alert_at
+        if warn:
+            chunk = UI["bad"]
+        elif (not invert and val >= alert_at * 0.75) or (
+                invert and val <= alert_at * 1.25):
+            chunk = UI["accent"]
+        else:
+            chunk = UI["good"]
+        bar.setStyleSheet(
+            f"QProgressBar::chunk {{ background: {chunk}; border-radius: 4px; }}"
+            f"QProgressBar {{ background: {UI['inset']}; border-radius: 4px; }}")
+
+    def show_near_pet(self):
+        self._apply_max_height()
+        self.refresh()
+        self.adjustSize()
+        area = work_area()
+        geo = self.pet.frameGeometry()
+        edge = self.pet.util.get("edge", "right")
+        if edge == "left":
+            x = geo.right() + 10
+            if x + self.width() > area.x() + area.width():
+                x = geo.x() - self.width() - 10
+        else:
+            x = geo.x() - self.width() - 10
+            if x < area.x():
+                x = geo.right() + 10
+        y = max(area.y(), min(geo.y(), area.y() + area.height() - self.height()))
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+        apply_overlay_props(self)
+        if self.pet._workspace:
+            self.pet._workspace.sync(force=True)
+        self._timer.start(1500)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        apply_overlay_props(self)
+
+    def hideEvent(self, e):
+        self._timer.stop()
+        super().hideEvent(e)
+
+
 class SizeDialog(QDialog):
     def __init__(self, current_scale, callback, parent=None):
         super().__init__(parent)
@@ -466,18 +1897,29 @@ class TreatIcon(QWidget):
     def __init__(self, pet):
         super().__init__()
         self.pet = pet
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+        )
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.resize(52, 36)
+        self.resize(56, 40)
         self._home = QPoint()
         self._drag_start = QPoint()
-        self._reset()
+        self._dragging = False
+        self.reposition()
         self.show()
 
+    def reposition(self):
+        area = work_area()
+        self._home = QPoint(
+            area.x() + area.width() - self.width() - 20,
+            area.y() + area.height() - self.height() - 14,
+        )
+        if not self._dragging:
+            self.move(self._home)
+
     def _reset(self):
-        s = QApplication.primaryScreen().geometry()
-        self._home = QPoint(s.width() - 85, s.height() - 85)
-        self.move(self._home)
+        self._dragging = False
+        self.reposition()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -533,6 +1975,7 @@ class TreatIcon(QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
+            self._dragging = True
             self._drag_start = e.globalPos() - self.pos()
 
     def mouseMoveEvent(self, e):
@@ -540,563 +1983,13 @@ class TreatIcon(QWidget):
             self.move(e.globalPos() - self._drag_start)
 
     def mouseReleaseEvent(self, _):
-        pet_rect = QRect(self.pet.pos(), self.pet.size())
-        if pet_rect.contains(self.pos() + QPoint(26, 18)):
+        treat_global = QRect(self.mapToGlobal(QPoint(0, 0)), self.size())
+        if treat_global.intersects(self.pet.hit_rect_global()):
             self.pet.feed()
         self._reset()
 
 
-# ═══════════════════════════════════════════════════════════════
-#  CAT RENDERER — draws a beautiful anatomical cat
-# ═══════════════════════════════════════════════════════════════
-class CatDraw:
-
-    @staticmethod
-    def draw_cat(p, scale, facing, ground_y, cx, anim):
-        p.save()
-        p.translate(cx, ground_y)
-        sf = scale * facing
-        p.scale(sf, scale)
-
-        walk      = anim.get("walk", 0.0)
-        tail_ph   = anim.get("tail", 0.0)
-        blink     = anim.get("blink", False)
-        ear_tw    = anim.get("ear_tw", 0.0)
-        breath    = math.sin(anim.get("breath", 0.0)) * 1.2
-        head_tilt = anim.get("head_tilt", 0.0)
-        crouch    = anim.get("crouch", 0.0)
-        sleeping  = anim.get("sleeping", False)
-        sitting   = anim.get("sitting", False)
-        loafing   = anim.get("loafing", False)
-        mouth     = anim.get("mouth", False)
-        purr      = anim.get("purr", False)
-        happy_eyes = anim.get("happy_eyes", False)
-        alert_eyes = anim.get("alert_eyes", False)
-        grooming  = anim.get("grooming", 0.0)
-        stretching = anim.get("stretching", 0.0)
-
-        if loafing or sleeping:
-            CatDraw._loaf(p, tail_ph, blink, breath, sleeping, happy_eyes)
-        elif sitting:
-            CatDraw._sit(p, tail_ph, blink, ear_tw, breath, head_tilt,
-                         purr, mouth, happy_eyes, alert_eyes, grooming)
-        else:
-            CatDraw._stand(p, walk, tail_ph, blink, ear_tw, breath,
-                           head_tilt, crouch, mouth, purr, happy_eyes,
-                           alert_eyes, grooming, stretching)
-
-        p.restore()
-
-    # ── STANDING / WALKING ──
-    @staticmethod
-    def _stand(p, walk, tail_ph, blink, ear_tw, breath, head_tilt,
-               crouch, mouth, purr, happy_eyes, alert_eyes, grooming, stretching):
-
-        body_len = 58 + stretching * 18
-        body_y = -24 - breath + crouch * 10
-        body_h = 19 + breath * 0.3
-
-        # shadow
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.SHADOW))
-        p.drawEllipse(QPointF(0, 2), body_len * 0.4, 5)
-
-        # tail (behind)
-        CatDraw._tail(p, -body_len * 0.42, body_y - 4, tail_ph)
-
-        # back legs
-        back_x = -body_len * 0.26
-        front_x = body_len * 0.30
-        leg_h = 24 - crouch * 10
-
-        phases = [
-            math.sin(walk) * 9,
-            math.sin(walk + math.pi) * 9,
-            math.sin(walk + math.pi * 0.5) * 9,
-            math.sin(walk + math.pi * 1.5) * 9,
-        ]
-
-        # back legs (behind body)
-        CatDraw._leg(p, back_x - 6, body_y + body_h * 0.55, leg_h, phases[0], True)
-        CatDraw._leg(p, back_x + 4, body_y + body_h * 0.55, leg_h, phases[1], True)
-
-        # === BODY ===
-        bp = QPainterPath()
-        bx1 = -body_len * 0.46
-        bx2 = body_len * 0.46
-
-        # top line (back arch)
-        bp.moveTo(bx1, body_y + 2)
-        bp.cubicTo(bx1 - 2, body_y - body_h * 0.9,
-                   bx2 + 2, body_y - body_h * 0.9,
-                   bx2, body_y + 2)
-        # bottom line (belly)
-        bp.cubicTo(bx2, body_y + body_h * 1.15,
-                   bx1, body_y + body_h * 1.15,
-                   bx1, body_y + 2)
-
-        # body gradient
-        body_grad = QRadialGradient(0, body_y - 5, body_len * 0.5)
-        body_grad.setColorAt(0.0, C.FUR_LIGHT)
-        body_grad.setColorAt(0.4, C.FUR_MID)
-        body_grad.setColorAt(0.8, C.FUR_BASE)
-        body_grad.setColorAt(1.0, C.FUR_DARK)
-
-        p.setPen(QPen(C.FUR_EDGE, 1.8))
-        p.setBrush(QBrush(body_grad))
-        p.drawPath(bp)
-
-        # belly fur lighter patch
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.BELLY))
-        belly_path = QPainterPath()
-        belly_path.addEllipse(QPointF(2, body_y + body_h * 0.45),
-                              body_len * 0.22, body_h * 0.42)
-        p.drawPath(belly_path)
-
-        # chest white patch
-        p.setBrush(QBrush(C.CHEST_WHITE))
-        p.drawEllipse(QPointF(body_len * 0.28, body_y + 2), 8, 6)
-
-        # spine stripe
-        p.setPen(QPen(C.FUR_DARK, 1.8))
-        p.setBrush(Qt.NoBrush)
-        sp = QPainterPath()
-        sp.moveTo(bx1 + 14, body_y - body_h * 0.45)
-        sp.cubicTo(-5, body_y - body_h * 0.65,
-                   5, body_y - body_h * 0.65,
-                   bx2 - 14, body_y - body_h * 0.45)
-        p.drawPath(sp)
-
-        # subtle fur texture lines
-        p.setPen(QPen(C.FUR_HIGHLIGHT, 0.6))
-        for i in range(5):
-            fx = bx1 + 15 + i * (body_len * 0.15)
-            fy = body_y - body_h * 0.3 + random.uniform(-0.1, 0.1)
-            p.drawLine(QPointF(fx, fy), QPointF(fx + 4, fy + 3))
-
-        # collar
-        collar_x = body_len * 0.33
-        collar_y = body_y + 1
-        p.setPen(QPen(C.COLLAR_DARK, 1))
-        p.setBrush(QBrush(C.COLLAR))
-        cp = QPainterPath()
-        cp.moveTo(collar_x - 8, collar_y - 4)
-        cp.cubicTo(collar_x - 2, collar_y - 7,
-                   collar_x + 8, collar_y - 7,
-                   collar_x + 12, collar_y - 3)
-        cp.cubicTo(collar_x + 8, collar_y + 1,
-                   collar_x - 2, collar_y + 1,
-                   collar_x - 8, collar_y - 2)
-        p.drawPath(cp)
-
-        # bell
-        p.setPen(QPen(C.BELL.darker(140), 0.8))
-        p.setBrush(QBrush(C.BELL))
-        p.drawEllipse(QPointF(collar_x + 3, collar_y + 1), 3.5, 3.5)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.BELL_SHINE))
-        p.drawEllipse(QPointF(collar_x + 2, collar_y - 0.5), 1.2, 1.2)
-        p.setPen(QPen(C.COLLAR_DARK, 0.8))
-        p.drawLine(QPointF(collar_x + 1.5, collar_y + 1),
-                   QPointF(collar_x + 4.5, collar_y + 1))
-
-        # front legs (in front of body)
-        CatDraw._leg(p, front_x - 6, body_y + body_h * 0.55, leg_h, phases[2], False)
-        CatDraw._leg(p, front_x + 4, body_y + body_h * 0.55, leg_h, phases[3], False)
-
-        # grooming paw raised
-        if grooming > 0:
-            paw_y = body_y - 8 - math.sin(grooming * 3) * 5
-            p.setPen(QPen(C.FUR_EDGE, 1.2))
-            p.setBrush(QBrush(C.FUR_MID))
-            p.drawEllipse(QPointF(front_x + 14, paw_y), 5, 4)
-
-        # head
-        head_x = body_len * 0.40
-        head_y = body_y - body_h * 0.25 + head_tilt * 2
-        CatDraw._head(p, head_x, head_y, blink, ear_tw, head_tilt,
-                       purr, mouth, happy_eyes, alert_eyes, grooming)
-
-    # ── SITTING ──
-    @staticmethod
-    def _sit(p, tail_ph, blink, ear_tw, breath, head_tilt,
-             purr, mouth, happy_eyes, alert_eyes, grooming):
-
-        body_y = -20 - breath
-
-        # shadow
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.SHADOW))
-        p.drawEllipse(QPointF(0, 3), 24, 5)
-
-        # tail wrapping around
-        CatDraw._sit_tail(p, tail_ph)
-
-        # body (oval, upright-ish)
-        body_grad = QRadialGradient(-3, body_y - 6, 30)
-        body_grad.setColorAt(0.0, C.FUR_LIGHT)
-        body_grad.setColorAt(0.5, C.FUR_MID)
-        body_grad.setColorAt(1.0, C.FUR_BASE)
-
-        p.setPen(QPen(C.FUR_EDGE, 1.8))
-        p.setBrush(QBrush(body_grad))
-        body_path = QPainterPath()
-        body_path.addEllipse(QPointF(0, body_y), 22, 24 + breath * 0.3)
-        p.drawPath(body_path)
-
-        # belly
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.BELLY))
-        p.drawEllipse(QPointF(3, body_y + 6), 12, 11)
-
-        # chest patch
-        p.setBrush(QBrush(C.CHEST_WHITE))
-        p.drawEllipse(QPointF(3, body_y - 6), 7, 5)
-
-        # front paws
-        p.setPen(QPen(C.FUR_EDGE, 1.2))
-        p.setBrush(QBrush(C.FUR_MID))
-        p.drawEllipse(QPointF(-9, body_y + 20), 7, 5)
-        p.drawEllipse(QPointF(9, body_y + 20), 7, 5)
-
-        # paw pads
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.PAW_PAD))
-        p.drawEllipse(QPointF(-9, body_y + 21), 3.5, 2.5)
-        p.drawEllipse(QPointF(9, body_y + 21), 3.5, 2.5)
-
-        # toe beans
-        for ox in [-9, 9]:
-            for bx, by in [(-1.5, -1), (0, -2), (1.5, -1)]:
-                p.setBrush(QBrush(C.PAW_BEAN))
-                p.drawEllipse(QPointF(ox + bx, body_y + 20 + by), 1.2, 1)
-
-        # collar
-        p.setPen(QPen(C.COLLAR_DARK, 1))
-        p.setBrush(QBrush(C.COLLAR))
-        p.drawRoundedRect(QRectF(-11, body_y - 12, 22, 5), 2.5, 2.5)
-        p.setBrush(QBrush(C.BELL))
-        p.drawEllipse(QPointF(0, body_y - 8), 3.5, 3.5)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.BELL_SHINE))
-        p.drawEllipse(QPointF(-1, body_y - 9.5), 1, 1)
-
-        # head
-        CatDraw._head(p, 0, body_y - 28, blink, ear_tw, head_tilt,
-                       purr, mouth, happy_eyes, alert_eyes, grooming)
-
-    # ── LOAF / SLEEP ──
-    @staticmethod
-    def _loaf(p, tail_ph, blink, breath, sleeping, happy_eyes):
-        body_y = -12 - breath * 0.4
-
-        # shadow
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.SHADOW))
-        p.drawEllipse(QPointF(0, 3), 30, 5)
-
-        # tail curled
-        tw = math.sin(tail_ph * 0.4) * 6
-        tp = QPainterPath()
-        tp.moveTo(-24, body_y + 6)
-        tp.cubicTo(-32, body_y + 10 + tw,
-                   -30, 5,
-                   -16, 3)
-        tp.cubicTo(-6, 1, 8, -1, 22, 1)
-        p.setPen(QPen(C.FUR_EDGE, 7, Qt.SolidLine, Qt.RoundCap))
-        p.drawPath(tp)
-        p.setPen(QPen(C.FUR_MID, 5, Qt.SolidLine, Qt.RoundCap))
-        p.drawPath(tp)
-        p.setPen(QPen(C.TAIL_TIP, 3.5, Qt.SolidLine, Qt.RoundCap))
-        p.drawPoint(tp.pointAtPercent(1.0))
-
-        # loaf body
-        body_grad = QRadialGradient(-2, body_y - 4, 35)
-        body_grad.setColorAt(0.0, C.FUR_LIGHT)
-        body_grad.setColorAt(0.5, C.FUR_MID)
-        body_grad.setColorAt(1.0, C.FUR_BASE)
-
-        bp = QPainterPath()
-        bp.addRoundedRect(QRectF(-28, body_y - 10, 56, 24), 12, 12)
-        p.setPen(QPen(C.FUR_EDGE, 1.8))
-        p.setBrush(QBrush(body_grad))
-        p.drawPath(bp)
-
-        # paws peeking
-        p.setBrush(QBrush(C.FUR_LIGHT))
-        p.setPen(QPen(C.FUR_EDGE, 1))
-        p.drawEllipse(QPointF(20, body_y + 11), 6, 3.5)
-        p.drawEllipse(QPointF(24, body_y + 9), 5, 3)
-
-        # head tucked
-        head_y = body_y - 18
-        head_x = 8
-        CatDraw._head(p, head_x, head_y, blink or sleeping,
-                       0, -0.15 if sleeping else 0,
-                       False, False, happy_eyes, False, 0)
-
-        # zzz
-        if sleeping:
-            p.setPen(QPen(QColor(160, 155, 210, 170), 1.8))
-            offsets = [(24, -30, 10), (30, -38, 8), (35, -44, 7)]
-            for dx, dy, sz in offsets:
-                p.setFont(QFont("Sans", sz, QFont.Bold))
-                bob = math.sin(tail_ph + dx * 0.1) * 2
-                p.drawText(QPointF(head_x + dx, head_y + dy + bob), "z")
-
-    # ── HEAD ──
-    @staticmethod
-    def _head(p, hx, hy, blink, ear_tw, tilt, purr, mouth_open,
-              happy_eyes, alert_eyes, grooming):
-        p.save()
-        p.translate(hx, hy)
-        p.rotate(tilt * 10)
-
-        # head shape
-        head_grad = QRadialGradient(-2, -3, 20)
-        head_grad.setColorAt(0.0, C.FUR_LIGHT)
-        head_grad.setColorAt(0.5, C.FUR_MID)
-        head_grad.setColorAt(1.0, C.FUR_BASE)
-
-        hp = QPainterPath()
-        hp.addEllipse(QPointF(0, 0), 17, 15)
-        p.setPen(QPen(C.FUR_EDGE, 1.8))
-        p.setBrush(QBrush(head_grad))
-        p.drawPath(hp)
-
-        # forehead fur tuft
-        p.setPen(QPen(C.FUR_DARK, 1.2))
-        p.setBrush(Qt.NoBrush)
-        for dx in [-3, 0, 3]:
-            p.drawLine(QPointF(dx - 1, -14), QPointF(dx, -17))
-
-        # cheek fur (fluffy sides)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.FUR_LIGHT))
-        p.drawEllipse(QPointF(-10, 5), 7, 5)
-        p.drawEllipse(QPointF(10, 5), 7, 5)
-
-        # EARS
-        for side in [-1, 1]:
-            ex = side * 12
-            ey = -13
-            tw = ear_tw * side * 4
-
-            # outer ear
-            ear = QPainterPath()
-            ear.moveTo(ex - 6 * side, ey + 5)
-            ear.cubicTo(ex - 4 * side, ey - 8 + tw,
-                        ex + 1 * side, ey - 14 + tw,
-                        ex + 2 * side + tw, ey - 16 + tw)
-            ear.cubicTo(ex + 5 * side + tw, ey - 14 + tw,
-                        ex + 8 * side, ey - 6 + tw,
-                        ex + 7 * side, ey + 5)
-            ear.closeSubpath()
-
-            p.setPen(QPen(C.FUR_EDGE, 1.5))
-            p.setBrush(QBrush(C.FUR_DARK))
-            p.drawPath(ear)
-
-            # inner ear
-            inner = QPainterPath()
-            inner.moveTo(ex - 4 * side, ey + 3)
-            inner.cubicTo(ex - 2 * side, ey - 5 + tw,
-                          ex + 1 * side, ey - 10 + tw,
-                          ex + 2 * side + tw * 0.7, ey - 12 + tw)
-            inner.cubicTo(ex + 4 * side + tw * 0.7, ey - 10 + tw,
-                          ex + 6 * side, ey - 4 + tw,
-                          ex + 5 * side, ey + 3)
-            inner.closeSubpath()
-            p.setPen(Qt.NoPen)
-            p.setBrush(QBrush(C.INNER_EAR))
-            p.drawPath(inner)
-
-            # inner ear highlight
-            p.setBrush(QBrush(C.INNER_EAR2))
-            p.drawEllipse(QPointF(ex + 1 * side, ey - 4 + tw * 0.5), 3, 4)
-
-        # EYES
-        eye_y = -2
-        for side in [-1, 1]:
-            ex = side * 6.5
-
-            if blink:
-                p.setPen(QPen(C.FUR_DARK, 2))
-                p.setBrush(Qt.NoBrush)
-                p.drawArc(QRectF(ex - 4, eye_y - 2, 8, 5), 0, 180 * 16)
-            elif happy_eyes:
-                p.setPen(QPen(C.FUR_DARK, 2))
-                p.setBrush(Qt.NoBrush)
-                p.drawArc(QRectF(ex - 4, eye_y - 4, 8, 6), 0, 180 * 16)
-            else:
-                # eye white
-                p.setPen(QPen(C.FUR_EDGE, 1.2))
-                eye_shape = QPainterPath()
-                eye_shape.moveTo(ex - 5, eye_y)
-                eye_shape.cubicTo(ex - 5, eye_y - 5, ex + 5, eye_y - 5, ex + 5, eye_y)
-                eye_shape.cubicTo(ex + 5, eye_y + 4, ex - 5, eye_y + 4, ex - 5, eye_y)
-                p.setBrush(QBrush(QColor(240, 240, 235)))
-                p.drawPath(eye_shape)
-
-                # iris
-                iris_grad = QRadialGradient(ex - 0.5, eye_y - 0.5, 4)
-                iris_grad.setColorAt(0.0, C.EYE_INNER)
-                iris_grad.setColorAt(0.6, C.EYE_OUTER)
-                iris_grad.setColorAt(1.0, C.EYE_OUTER.darker(130))
-
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(iris_grad))
-                iris_size = 3.2 if not alert_eyes else 4.0
-                p.drawEllipse(QPointF(ex, eye_y), iris_size, iris_size + 0.5)
-
-                # pupil slit
-                p.setBrush(QBrush(C.EYE_PUPIL))
-                pw = 1.2 if not alert_eyes else 2.0
-                p.drawEllipse(QPointF(ex, eye_y), pw, iris_size + 0.3)
-
-                # shine
-                p.setBrush(QBrush(C.EYE_SHINE))
-                p.drawEllipse(QPointF(ex - 1.8, eye_y - 2), 1.3, 1.3)
-                p.setBrush(QBrush(C.EYE_SHINE2))
-                p.drawEllipse(QPointF(ex + 1.2, eye_y + 1), 0.8, 0.8)
-
-        # NOSE
-        p.setPen(QPen(C.FUR_EDGE, 0.8))
-        p.setBrush(QBrush(C.NOSE))
-        nose_path = QPainterPath()
-        nose_path.moveTo(0, 4)
-        nose_path.cubicTo(-1, 3.2, -3, 2, -2.8, 1.5)
-        nose_path.cubicTo(-2.5, 1, 0, 2, 0, 2)
-        nose_path.cubicTo(0, 2, 2.5, 1, 2.8, 1.5)
-        nose_path.cubicTo(3, 2, 1, 3.2, 0, 4)
-        p.drawPath(nose_path)
-
-        # nose shine
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(C.NOSE_SHINE))
-        p.drawEllipse(QPointF(-0.8, 2.2), 1, 0.7)
-
-        # MOUTH
-        p.setPen(QPen(C.MOUTH, 1.2))
-        p.setBrush(Qt.NoBrush)
-        if mouth_open:
-            # open mouth
-            p.drawArc(QRectF(-4, 4, 8, 6), 200 * 16, 140 * 16)
-            # tongue
-            p.setPen(Qt.NoPen)
-            p.setBrush(QBrush(C.TONGUE))
-            p.drawEllipse(QPointF(0, 8), 2.5, 1.8)
-        else:
-            # closed Y-shaped mouth
-            p.drawLine(QPointF(0, 4.5), QPointF(-3.5, 7.5))
-            p.drawLine(QPointF(0, 4.5), QPointF(3.5, 7.5))
-
-        # WHISKERS
-        p.setPen(QPen(C.WHISKER, 0.7))
-        for side in [-1, 1]:
-            base_x = side * 9
-            for i, (angle, length) in enumerate([(-8, 20), (0, 22), (8, 18)]):
-                wy = 3 + angle * 0.15
-                p.drawLine(QPointF(base_x, wy),
-                           QPointF(base_x + side * length, wy + angle * 0.3))
-
-        # purr vibration lines
-        if purr:
-            p.setPen(QPen(QColor(200, 195, 220, 80), 0.7))
-            for side in [-1, 1]:
-                for i in range(3):
-                    px = side * (20 + i * 3)
-                    py = -2 + i * 4
-                    p.drawArc(QRectF(px - 2, py - 2, 4, 4),
-                              (90 + side * 40) * 16, 100 * 16)
-
-        p.restore()
-
-    # ── TAIL ──
-    @staticmethod
-    def _tail(p, bx, by, phase):
-        w1 = math.sin(phase) * 28
-        w2 = math.sin(phase * 0.7 + 1.2) * 18
-
-        tp = QPainterPath()
-        tp.moveTo(bx, by)
-        tp.cubicTo(bx - 12, by - 22 + w1 * 0.4,
-                   bx - 22, by - 42 + w2,
-                   bx - 18, by - 58 + w1 * 0.6)
-
-        # thick outline
-        p.setPen(QPen(C.FUR_EDGE, 8, Qt.SolidLine, Qt.RoundCap))
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(tp)
-        # fur color
-        p.setPen(QPen(C.FUR_MID, 6, Qt.SolidLine, Qt.RoundCap))
-        p.drawPath(tp)
-        # highlight
-        p.setPen(QPen(C.FUR_LIGHT, 3, Qt.SolidLine, Qt.RoundCap))
-        p.drawPath(tp)
-        # tip
-        end = tp.pointAtPercent(1.0)
-        p.setPen(QPen(C.TAIL_TIP, 4, Qt.SolidLine, Qt.RoundCap))
-        p.drawPoint(end)
-
-    @staticmethod
-    def _sit_tail(p, phase):
-        tw = math.sin(phase) * 12
-        tp = QPainterPath()
-        tp.moveTo(-20, -8)
-        tp.cubicTo(-28, -4 + tw, -30, 6, -18, 4)
-        tp.cubicTo(-8, 2, 6, 0, 22, 2)
-
-        p.setPen(QPen(C.FUR_EDGE, 7, Qt.SolidLine, Qt.RoundCap))
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(tp)
-        p.setPen(QPen(C.FUR_MID, 5, Qt.SolidLine, Qt.RoundCap))
-        p.drawPath(tp)
-        end = tp.pointAtPercent(1.0)
-        p.setPen(QPen(C.TAIL_TIP, 3.5, Qt.SolidLine, Qt.RoundCap))
-        p.drawPoint(end)
-
-    # ── LEG ──
-    @staticmethod
-    def _leg(p, lx, ly, length, phase, is_back):
-        knee_y = ly + length * 0.45
-        paw_x = lx + phase
-        paw_y = 0
-
-        # thigh
-        thigh_c = C.FUR_DARK if is_back else C.FUR_BASE
-        p.setPen(QPen(C.FUR_EDGE, 7 if is_back else 7.5, Qt.SolidLine, Qt.RoundCap))
-        p.setBrush(Qt.NoBrush)
-        p.drawLine(QPointF(lx, ly), QPointF(lx + phase * 0.25, knee_y))
-
-        # inner thigh color
-        p.setPen(QPen(thigh_c, 5 if is_back else 5.5, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(QPointF(lx, ly), QPointF(lx + phase * 0.25, knee_y))
-
-        # shin
-        shin_c = C.FUR_DARK.lighter(110) if is_back else C.FUR_MID
-        p.setPen(QPen(C.FUR_EDGE, 6, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(QPointF(lx + phase * 0.25, knee_y), QPointF(paw_x, paw_y))
-        p.setPen(QPen(shin_c, 4.5, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(QPointF(lx + phase * 0.25, knee_y), QPointF(paw_x, paw_y))
-
-        # paw
-        p.setPen(QPen(C.FUR_EDGE, 1.2))
-        paw_c = C.FUR_LIGHT if not is_back else C.FUR_MID
-        p.setBrush(QBrush(paw_c))
-        p.drawEllipse(QPointF(paw_x, paw_y), 5, 3)
-
-        # paw pads
-        if not is_back:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QBrush(C.PAW_PAD))
-            p.drawEllipse(QPointF(paw_x, paw_y + 0.8), 2.8, 1.5)
-            # toe beans
-            for bx in [-1.5, 0, 1.5]:
-                p.setBrush(QBrush(C.PAW_BEAN))
-                p.drawEllipse(QPointF(paw_x + bx, paw_y - 0.8), 1, 0.8)
-
+# Cat drawing lives in cat_design.py — CatDraw, make_tray_icon
 
 # ═══════════════════════════════════════════════════════════════
 #  MAIN PET WIDGET
@@ -1121,27 +2014,38 @@ class Pet(QWidget):
     def __init__(self):
         super().__init__()
 
-        # CRITICAL: transparent, frameless, always-on-top, no taskbar
+        # Frameless always-on-top — no X11Bypass (breaks mouse input on XWayland)
         self.setWindowFlags(
             Qt.FramelessWindowHint
             | Qt.WindowStaysOnTopHint
             | Qt.Tool
-            | Qt.X11BypassWindowManagerHint
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setStyleSheet("background:transparent;")
 
         self.scale = DEFAULT_SCALE
+        self._saved_x = None
+        self._saved_y = None
+        self.treat = None
+        self.tray = None
+        self.panel = None
+        self._last_area = None
+        self.util = dict(DEFAULT_UTIL)
+        self._alert_times = {}
+        self._press_global = QPoint()
+        self._maybe_drag = False
         self._load_settings()
         self._apply_size()
 
-        screen = QApplication.primaryScreen().geometry()
-        self.screen_rect = screen
-        self.move(random.randint(100, screen.width() - 300), self._ground_y_pos())
+        self.screen_rect = work_area()
+        self._place_sidebar()
 
         # state
-        self.state = self.S_IDLE
+        self.state = self.S_SIT
         self.facing = 1
         self.frame = 0
         self.idle_ticks = 0
@@ -1150,21 +2054,18 @@ class Pet(QWidget):
         self.hover = False
 
         # animation
-        self.walk_phase = 0.0
         self.tail_phase = 0.0
+        self.tail_moving = False
+        self.tail_move_timer = random.randint(120, 280)
         self.breath_phase = 0.0
         self.blink_timer = random.randint(40, 120)
         self.blinking = False
         self.ear_twitch = 0.0
         self.ear_twitch_timer = random.randint(60, 180)
         self.head_tilt = 0.0
-        self.groom_phase = 0.0
-        self.stretch_phase = 0.0
         self.purring = False
 
         self.transient_timer = 0
-        self.next_action_at = random.randint(100, 280)
-        self.calm_ticks = 0
         self.talk_text = ""
         self.click_times: list[float] = []
 
@@ -1172,11 +2073,18 @@ class Pet(QWidget):
         self.cpu = 0.0
         self.ram = 0.0
         self.temp = None
+        self.disk = None
         self.battery = None
         self.battery_plug = None
-        self.last_stress_notify = 0.0
+        self.top_cpu_name = "—"
+        self.top_cpu_pid = 0
+        self.top_cpu_pct = 0.0
 
         self.stats = CatStats()
+        self.brain = SystemBrain()
+        self.clipboard = ClipboardTracker()
+        self.watcher = ProcessWatcher()
+        self.watcher.set_names(self.util.get("process_watch", []))
         self.activity = ActivityMonitor()
         self.recent_keys = 0
         self.recent_mouse = 0
@@ -1189,12 +2097,17 @@ class Pet(QWidget):
         self.focus_timer = QTimer(self)
         self.focus_timer.timeout.connect(self._focus_tick)
 
-        self.target_x = float(self.x())
-        self.pick_target()
+        if self.util.get("sidebar", True):
+            self.facing = -1 if self.util.get("edge", "right") == "right" else 1
 
         # setup timers
-        self._mk_timer(self._update_sys, 2500)
+        self._mk_timer(self._update_sys, 2000)
+        self._mk_timer(self._update_tray_tooltip, 2000)
+        self._mk_timer(self._sync_screen, 1500)
+        self._workspace = WorkspaceFollower(self)
+        self._mk_timer(self._follow_workspace, 350)
         self._mk_timer(self.stats.decay, 30000)
+        self._mk_timer(self._save_settings, 45000)
         self._mk_timer(self.stats.save, 60000)
         self._mk_timer(self._uptime, 60000)
 
@@ -1203,7 +2116,21 @@ class Pet(QWidget):
         self._anim.start(TICK_MS)
 
         self._update_sys()
+        app = QApplication.instance()
+        if app:
+            app.installEventFilter(self)
         self.show()
+        QTimer.singleShot(400, lambda: self._workspace.sync(force=True))
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        apply_overlay_props(self)
+        if self._workspace:
+            self._workspace.sync(force=True)
+
+    def _follow_workspace(self):
+        if self._workspace:
+            self._workspace.sync()
 
     def _mk_timer(self, fn, ms):
         t = QTimer(self)
@@ -1211,19 +2138,55 @@ class Pet(QWidget):
         t.start(ms)
         return t
 
-    def _ground_y_pos(self):
-        cat_h = int(70 * self.scale)
-        return self.screen_rect.height() - cat_h - GROUND_MARGIN
+    def ground_line_y(self):
+        """Y coordinate (in widget space) where cat paws touch the ground."""
+        foot = SIDEBAR_FOOT_PAD if self.util.get("sidebar", True) else FOOT_PAD
+        status = 0 if self.util.get("sidebar", True) and not self.util.get("hud", False) else STATUS_BAR_H
+        return self.height() - foot - status
+
+    def _sidebar_x(self):
+        area = self.screen_rect
+        if self.util.get("edge", "right") == "left":
+            return area.x() + SIDEBAR_MARGIN
+        return area.x() + area.width() - self.width() - SIDEBAR_MARGIN
+
+    def _clamp_sidebar_y(self, y):
+        area = self.screen_rect
+        lo = area.y() + EDGE_MARGIN
+        hi = area.y() + area.height() - self.height() - EDGE_MARGIN
+        return max(lo, min(int(y), max(lo, hi)))
+
+    def _place_sidebar(self):
+        area = work_area()
+        self.screen_rect = area
+        x = self._sidebar_x()
+        if self._saved_y is not None:
+            y = self._clamp_sidebar_y(self._saved_y)
+        else:
+            y = area.y() + (area.height() - self.height()) // 2
+        self.move(x, y)
+        self.facing = -1 if self.util.get("edge", "right") == "right" else 1
+
+    def _bubble_pad(self):
+        if self.util.get("sidebar", True):
+            return SIDEBAR_BUBBLE_PAD
+        return BUBBLE_PAD
 
     def _apply_size(self):
-        w = int(180 * self.scale) + 40
-        h = int(140 * self.scale) + 70
-        self.resize(max(80, w), max(60, h))
+        bp = self._bubble_pad()
+        sidebar = self.util.get("sidebar", True)
+        side = SIDEBAR_SIDE_PAD if sidebar else SIDE_PAD
+        foot = SIDEBAR_FOOT_PAD if sidebar else FOOT_PAD
+        status = 0 if sidebar and not self.util.get("hud", False) else STATUS_BAR_H
+        w = int(CAT_LOGIC_W * self.scale) + side * 2
+        h = int(CAT_LOGIC_H * self.scale) + bp + foot + status
+        self.resize(max(80, w), max(72, h))
 
     def set_scale(self, s):
         self.scale = max(MIN_SCALE, min(MAX_SCALE, s))
+        cy = self.y() + self.height() // 2
         self._apply_size()
-        self.move(self.x(), self._ground_y_pos())
+        self.move(self._sidebar_x(), self._clamp_sidebar_y(cy - self.height() // 2))
         self._save_settings()
         self.update()
 
@@ -1232,28 +2195,500 @@ class Pet(QWidget):
             try:
                 d = json.loads(SETTINGS_PATH.read_text())
                 self.scale = d.get("scale", DEFAULT_SCALE)
+                if "sidebar_y" in d:
+                    self._saved_y = int(d["sidebar_y"])
+                elif "y" in d:
+                    self._saved_y = int(d["y"])
+                for k, v in d.get("util", {}).items():
+                    if k in DEFAULT_UTIL:
+                        self.util[k] = v
             except Exception:
                 pass
 
     def _save_settings(self):
         try:
-            SETTINGS_PATH.write_text(json.dumps({"scale": self.scale}))
+            SETTINGS_PATH.write_text(json.dumps({
+                "scale": self.scale,
+                "sidebar_y": self.y(),
+                "util": self.util,
+            }, indent=2))
         except Exception:
             pass
 
+    def _sync_screen(self):
+        area = work_area()
+        if self._last_area and area == self._last_area:
+            return
+        self._last_area = area
+        self.screen_rect = area
+        self.move(self._sidebar_x(), self._clamp_sidebar_y(self.y()))
+        if self._panel_is_visible():
+            self._safe_panel().show_near_pet()
+
+    def hit_rect_global(self):
+        """Body hit box for feeding — center of widget, not full transparent bounds."""
+        r = self.rect()
+        margin_x = int(r.width() * 0.14)
+        top = int(r.height() * 0.10)
+        bottom = int(self.ground_line_y() + 6)
+        local = QRect(margin_x, top, r.width() - margin_x * 2, bottom - top)
+        return QRect(self.mapToGlobal(local.topLeft()), local.size())
+
+    def reset_position(self):
+        self._saved_y = None
+        self._place_sidebar()
+        self._save_settings()
+        if self._panel_is_visible():
+            self._safe_panel().show_near_pet()
+
     def _uptime(self):
         self.stats.uptime_min += 1
+
+    def _safe_panel(self):
+        p = self.panel
+        if p is None:
+            return None
+        try:
+            p.isVisible()
+            return p
+        except RuntimeError:
+            self.panel = None
+            return None
+
+    def _panel_is_visible(self):
+        p = self._safe_panel()
+        return p is not None and p.isVisible()
 
     def _update_sys(self):
         self.cpu = psutil.cpu_percent(interval=None)
         self.ram = psutil.virtual_memory().percent
         self.temp = get_cpu_temp()
+        self.disk = get_disk_usage()
         self.battery, self.battery_plug = get_battery()
+        name, pid, pct = get_top_cpu_proc()
+        self.top_cpu_name = name
+        self.top_cpu_pid = pid
+        self.top_cpu_pct = pct
+        self.clipboard.poll()
+        self.brain.tick(self)
+        self._check_alerts()
+        self._update_tray_tooltip()
+        if self._panel_is_visible():
+            self._safe_panel().refresh()
+        self.update()
 
-    def pick_target(self):
-        margin = 80
-        mx = max(margin + 1, self.screen_rect.width() - self.width() - margin)
-        self.target_x = float(random.randint(margin, mx))
+    def _status_line_short(self):
+        parts = [f"CPU {self.cpu:.0f}%", f"RAM {self.ram:.0f}%"]
+        if self.temp is not None:
+            parts.append(f"{self.temp:.0f}°C")
+        if self.disk is not None:
+            parts.append(f"disk {self.disk:.0f}%")
+        if self.battery is not None:
+            plug = "plugged" if self.battery_plug else "battery"
+            parts.append(f"{plug} {self.battery:.0f}%")
+        return "  ".join(parts)
+
+    def _build_system_report(self):
+        lines = [
+            f"Desktop Cat — {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+            "",
+            self._status_line_short(),
+            f"Top CPU: {self.top_cpu_name} (pid {self.top_cpu_pid}, {self.top_cpu_pct:.1f}%)",
+            "",
+        ]
+        by_cpu, by_ram = get_top_procs(5)
+        lines.append("Top CPU:")
+        for p in by_cpu:
+            lines.append(
+                f"  {p['pid']:>6}  {p['name']:<18} {p.get('cpu_percent', 0):5.1f}%")
+        lines.append("Top RAM:")
+        for p in by_ram:
+            lines.append(
+                f"  {p['pid']:>6}  {p['name']:<18} {p.get('memory_percent', 0):5.1f}%")
+        if self.focus_active:
+            mm, ss = divmod(max(0, self.focus_secs), 60)
+            label = "Focus" if self.focus_mode == "focus" else "Break"
+            lines.append(f"\nTimer: {label} {mm:02d}:{ss:02d}")
+        lines.append(f"\nInsight: {self.brain.insight}")
+        det = self.brain.detail_line()
+        if det:
+            lines.append(det)
+        lines.append(self.brain.trend_summary(self))
+        return "\n".join(lines)
+
+    def _update_tray_tooltip(self):
+        if not self.tray:
+            return
+        tip = f"{self.stats.name} — {self._status_line_short()}"
+        if self.brain.insight_level != "ok":
+            tip += f"\n💡 {self.brain.insight}"
+        if self.focus_active:
+            mm, ss = divmod(max(0, self.focus_secs), 60)
+            label = "Focus" if self.focus_mode == "focus" else "Break"
+            tip += f"\n{label} {mm:02d}:{ss:02d}"
+        self.tray.setToolTip(tip)
+
+    def _check_alerts(self):
+        if self.util.get("dnd", False) or not self.util.get("alerts", True):
+            return
+        now = time.time()
+        cd = self.util.get("alert_cooldown", 300)
+
+        def fire(key, condition, title, body, bubble=None):
+            if not condition:
+                return
+            if now - self._alert_times.get(key, 0) < cd:
+                return
+            self._alert_times[key] = now
+            notify(title, body)
+            if bubble and self.state not in (self.S_TALK,):
+                self.say_raw(bubble, 55)
+
+        cpu_thr = self.util.get("cpu_alert", 90)
+        ram_thr = self.util.get("ram_alert", 92)
+        sustained = (
+            len(self.brain.cpu_hist) >= 6
+            and sum(self.brain.cpu_hist[-6:]) / 6 >= cpu_thr - 8
+        )
+        if sustained and self.cpu >= cpu_thr - 10:
+            fire(
+                "cpu_trend",
+                True,
+                "Sustained High CPU",
+                f"CPU averaged high — {self.top_cpu_name}",
+                self.brain.insight if self.brain.insight_level == "warn" else None,
+            )
+        if self.cpu >= cpu_thr:
+            fire(
+                "cpu",
+                True,
+                "High CPU",
+                f"CPU {self.cpu:.0f}% — {self.top_cpu_name} ({self.top_cpu_pct:.0f}%)",
+                f"CPU {self.cpu:.0f}%! {self.top_cpu_name} is hogging it.",
+            )
+        if self.ram >= ram_thr:
+            fire(
+                "ram",
+                True,
+                "High RAM",
+                f"RAM {self.ram:.0f}%",
+                f"RAM {self.ram:.0f}% — memory is tight!",
+            )
+        temp_thr = self.util.get("temp_alert", 85)
+        if self.temp is not None and self.temp >= temp_thr:
+            fire(
+                "temp",
+                True,
+                "High Temperature",
+                f"CPU {self.temp:.0f}°C",
+                f"It's {self.temp:.0f}°C — running hot!",
+            )
+        disk_thr = self.util.get("disk_alert", 90)
+        if self.disk is not None and self.disk >= disk_thr:
+            fire(
+                "disk",
+                True,
+                "Disk Almost Full",
+                f"Root disk {self.disk:.0f}% used",
+                f"Disk {self.disk:.0f}% full — clean up soon!",
+            )
+        bat_thr = self.util.get("battery_alert", 15)
+        if (self.battery is not None and not self.battery_plug
+                and self.battery <= bat_thr):
+            fire(
+                "battery",
+                True,
+                "Low Battery",
+                f"Battery {self.battery:.0f}%",
+                f"Battery {self.battery:.0f}% — plug in!",
+            )
+
+    def copy_system_report(self):
+        QApplication.clipboard().setText(self._build_system_report())
+        self.say_raw("System report copied!", 22)
+        notify("Desktop Cat", "System report copied to clipboard")
+
+    def kill_top_cpu(self):
+        if self.top_cpu_pid <= 1:
+            self.say_raw("No process to kill.", 20)
+            return
+        ans = QMessageBox.question(
+            self,
+            "Kill Top CPU Process",
+            f"Terminate {self.top_cpu_name} (pid {self.top_cpu_pid}, "
+            f"{self.top_cpu_pct:.1f}% CPU)?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            psutil.Process(self.top_cpu_pid).terminate()
+            self.say_raw(f"Killed {self.top_cpu_name}.", 28)
+            notify("Desktop Cat", f"Terminated {self.top_cpu_name}")
+        except Exception as exc:
+            self.say_raw(f"Couldn't kill it: {exc}", 30)
+
+    def toggle_media(self):
+        if media_toggle():
+            self.say_raw("*tap* Media toggled.", 18)
+        else:
+            self.say_raw("No playerctl found.", 22)
+
+    def lock_session(self):
+        if lock_screen():
+            self.say_raw("Locked. *stretches*", 18)
+        else:
+            self.say_raw("No lock command found.", 22)
+
+    def toggle_mute_audio(self):
+        if toggle_mute():
+            self.say_raw("Audio toggled.", 16)
+        else:
+            self.say_raw("Install pactl/pamixer for mute.", 22)
+
+    def kill_top_ram(self):
+        pid = self.brain.top_ram_pid
+        name = self.brain.top_ram_name
+        pct = self.brain.top_ram_pct
+        if pid <= 1:
+            self.say_raw("No RAM hog found.", 20)
+            return
+        ans = QMessageBox.question(
+            self, "Kill Top RAM Process",
+            f"Terminate {name} (pid {pid}, {pct:.1f}% RAM)?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            psutil.Process(pid).terminate()
+            self.say_raw(f"Killed {name}.", 28)
+            notify("Desktop Cat", f"Terminated {name}")
+        except Exception as exc:
+            self.say_raw(f"Couldn't kill: {exc}", 30)
+
+    def show_insight(self):
+        self.say_raw(self.brain.insight, 55)
+        if self.brain.insight_level == "warn":
+            notify("Cat Insight", self.brain.insight)
+
+    def toggle_dnd(self):
+        self.util["dnd"] = not self.util.get("dnd", False)
+        self._save_settings()
+        state = "ON — alerts muted" if self.util["dnd"] else "OFF"
+        self.say_raw(f"DND {state}", 25)
+        notify("Desktop Cat", f"Do Not Disturb {state}")
+
+    def set_volume_pct(self, pct):
+        if set_volume(pct):
+            self.brain.volume = pct
+
+    def brightness_up(self):
+        cur = self.brain.brightness or get_brightness() or 50
+        if set_brightness(min(100, cur + 10)):
+            self.brain.brightness = min(100, cur + 10)
+            self.say_raw(f"Brightness {self.brain.brightness}%", 16)
+
+    def brightness_down(self):
+        cur = self.brain.brightness or get_brightness() or 50
+        if set_brightness(max(5, cur - 10)):
+            self.brain.brightness = max(5, cur - 10)
+            self.say_raw(f"Brightness {self.brain.brightness}%", 16)
+
+    def refresh_weather(self):
+        self.brain._weather_at = 0
+        w = fetch_weather(self.util.get("weather_city", ""))
+        if w:
+            self.brain.weather = w
+            self.say_raw(w, 40)
+        else:
+            self.say_raw("Weather fetch failed (need curl).", 25)
+
+    def show_wifi(self):
+        w = self.brain.wifi_line or get_wifi_status()
+        self.say_raw(w or "No WiFi info (need nmcli).", 30)
+
+    def show_gpu(self):
+        g = self.brain.gpu_line or get_gpu_info()
+        self.say_raw(g or "No GPU stats (need nvidia-smi).", 30)
+
+    def paste_clip(self, text):
+        QApplication.clipboard().setText(text)
+        self.say_raw("Pasted to clipboard.", 16)
+
+    def add_process_watch(self, name):
+        watches = list(self.util.get("process_watch", []))
+        if name not in watches:
+            watches.append(name)
+            self.util["process_watch"] = watches
+            self._save_settings()
+            self.watcher.set_names(watches)
+        self.say_raw(f"Watching {name}", 22)
+
+    def suspend_pc(self):
+        ans = QMessageBox.question(
+            self, "Suspend", "Suspend the system?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes and suspend_system():
+            self.shutdown()
+
+    def exec_command(self, text):
+        t = text.strip()
+        if not t:
+            return
+        low = t.lower()
+
+        if low in ("help", "?", "commands"):
+            self.say_raw(
+                "status · insight · lock · mute · dnd · weather · wifi · gpu · "
+                "volume 50 · brightness · kill cpu/ram · watch docker · "
+                "focus 25 · remind 10m · open app · suspend · copy",
+                80,
+            )
+            return
+
+        if low in ("insight", "advice", "tip", "tips", "why", "analyze"):
+            self.show_insight()
+            return
+
+        if low in ("status", "report"):
+            self.say_raw(self._status_line_short() + "\n" + self.brain.insight, 55)
+            return
+
+        if low in ("lock", "lock screen"):
+            self.lock_session()
+            return
+
+        if low in ("mute", "unmute"):
+            self.toggle_mute_audio()
+            return
+
+        if low in ("dnd", "do not disturb"):
+            self.toggle_dnd()
+            return
+
+        if low in ("weather",):
+            self.refresh_weather()
+            return
+
+        if low in ("wifi",):
+            self.show_wifi()
+            return
+
+        if low in ("gpu",):
+            self.show_gpu()
+            return
+
+        if low in ("suspend", "sleep"):
+            self.suspend_pc()
+            return
+
+        m = re.match(r"volume\s+(\d+)", low)
+        if m:
+            self.set_volume_pct(int(m.group(1)))
+            self.say_raw(f"Volume {m.group(1)}%", 16)
+            return
+
+        m = re.match(r"brightness\s+(\d+)", low)
+        if m:
+            set_brightness(int(m.group(1)))
+            self.say_raw(f"Brightness {m.group(1)}%", 16)
+            return
+
+        m = re.match(r"watch\s+(\S+)", low)
+        if m:
+            self.add_process_watch(m.group(1))
+            return
+
+        m = re.match(r"city\s+(.+)", low)
+        if m:
+            self.util["weather_city"] = m.group(1).strip()
+            self._save_settings()
+            self.refresh_weather()
+            return
+
+        m = re.match(r"note\s+(.+)", low)
+        if m:
+            try:
+                existing = NOTES_PATH.read_text() if NOTES_PATH.exists() else ""
+                NOTES_PATH.write_text(existing + m.group(1) + "\n")
+                self.say_raw("Note saved.", 16)
+            except Exception:
+                pass
+            return
+
+        if low in ("kill cpu", "kill hog", "kill"):
+            self.kill_top_cpu()
+            return
+
+        if low in ("kill ram", "kill memory"):
+            self.kill_top_ram()
+            return
+
+        if low in ("copy", "copy report"):
+            self.copy_system_report()
+            return
+
+        if low in ("media", "play", "pause"):
+            self.toggle_media()
+            return
+
+        m = re.match(r"focus\s+(\d+)", low)
+        if m:
+            self.start_focus(int(m.group(1)), "focus")
+            return
+
+        m = re.match(r"remind\s+(\d+(?:\.\d+)?)\s*m?\s+(.+)", low)
+        if m:
+            self.add_reminder(m.group(2).strip(), float(m.group(1)))
+            return
+
+        m = re.match(r"open\s+(\S+)", low)
+        if m:
+            app = m.group(1)
+            if launch_by_name(app):
+                self.say_raw(f"Opening {app}…", 20)
+            else:
+                self.say_raw(f"Can't find '{app}'.", 25)
+            return
+
+        m = re.match(r"launch\s+(\S+)", low)
+        if m:
+            app = m.group(1)
+            if launch_by_name(app):
+                self.say_raw(f"Launching {app}…", 20)
+            else:
+                self.say_raw(f"Can't find '{app}'.", 25)
+            return
+
+        self.say(t)
+
+    def _set_util(self, key, value):
+        self.util[key] = value
+        self._save_settings()
+        if self.tray:
+            self.tray.setContextMenu(_tray_menu(self))
+        self.update()
+
+    def _switch_edge(self):
+        edge = self.util.get("edge", "right")
+        self.util["edge"] = "left" if edge == "right" else "right"
+        self._place_sidebar()
+        self._save_settings()
+        if self._panel_is_visible():
+            self._safe_panel().show_near_pet()
+
+    def toggle_panel(self):
+        p = self._safe_panel()
+        if p is None:
+            self.panel = CatPanel(self)
+            p = self.panel
+        if p.isVisible():
+            p.hide()
+        else:
+            p.show_near_pet()
 
     def in_transient(self):
         return self.state in (
@@ -1268,8 +2703,18 @@ class Pet(QWidget):
 
     def tick(self):
         self.frame += 1
-        self.breath_phase += 0.07
-        self.tail_phase += 0.09
+        self.breath_phase += 0.05
+
+        # tail — occasional swish, not constant
+        self.tail_move_timer -= 1
+        if self.tail_move_timer <= 0:
+            self.tail_moving = random.random() < 0.55
+            self.tail_move_timer = (
+                random.randint(35, 75) if self.tail_moving
+                else random.randint(160, 380)
+            )
+        if self.tail_moving and self.state != self.S_SLEEP:
+            self.tail_phase += 0.07
 
         # blink
         self.blink_timer -= 1
@@ -1295,25 +2740,10 @@ class Pet(QWidget):
         # transient countdown
         if self.transient_timer > 0:
             self.transient_timer -= 1
-            if self.state == self.S_GROOM:
-                self.groom_phase += 0.12
-            elif self.state == self.S_STRETCH:
-                self.stretch_phase = min(1.0, self.stretch_phase + 0.04)
             if self.transient_timer <= 0:
-                self.groom_phase = 0
-                self.stretch_phase = 0
-                self.state = self.S_IDLE
+                self.state = self.S_SIT
         elif not self.dragging:
             self.decide_state()
-            self.move_step()
-
-        # walk animation
-        if self.state == self.S_WALK:
-            self.walk_phase += 0.2
-        elif self.state == self.S_POUNCE:
-            self.walk_phase += 0.4
-        else:
-            self.walk_phase *= 0.88
 
         self.purring = self.state in (self.S_PETTED, self.S_HAPPY, self.S_SIT)
 
@@ -1325,18 +2755,9 @@ class Pet(QWidget):
 
         if self.activity.started and (self.recent_keys > 5 or self.recent_mouse > 12):
             self.state = self.S_ALERT
-            self.calm_ticks = 0
             return
 
         if self.cpu > 80 or self.ram > 88:
-            self.state = self.S_STRESSED
-            now = time.time()
-            if (self.cpu > 90 or self.ram > 92) and now - self.last_stress_notify > 300:
-                self.last_stress_notify = now
-                notify("Cat Alert", f"CPU {self.cpu:.0f}%  RAM {self.ram:.0f}%")
-            return
-
-        if self.stats.hunger > 75:
             self.state = self.S_STRESSED
             return
 
@@ -1354,51 +2775,12 @@ class Pet(QWidget):
             self.state = self.S_SIT
             return
 
-        if self.cpu < 20 and self.ram < 55 and self.stats.happiness > 60:
+        if self.cpu < 20 and self.ram < 55:
             self.state = self.S_HAPPY
-        elif abs(self.x() - self.target_x) > 8:
-            self.state = self.S_WALK
         else:
-            self.state = self.S_IDLE
+            self.state = self.S_SIT
 
-        self.calm_ticks += 1
-        if self.calm_ticks > self.next_action_at and self.state in (
-                self.S_IDLE, self.S_HAPPY, self.S_SIT):
-            action = random.choice(["groom", "stretch", "pounce", "sit", "walk", "walk"])
-            if action == "groom":
-                self.start_transient(self.S_GROOM, 35)
-            elif action == "stretch":
-                self.start_transient(self.S_STRETCH, 28)
-            elif action == "pounce":
-                self.start_transient(self.S_POUNCE, 16)
-            elif action == "sit":
-                self.state = self.S_SIT
-            else:
-                self.pick_target()
-                self.state = self.S_WALK
-            self.calm_ticks = 0
-            self.next_action_at = random.randint(130, 380)
-
-    def move_step(self):
-        dx = self.target_x - self.x()
-        if abs(dx) <= 8:
-            self.idle_ticks += 1
-            if self.idle_ticks > 100 and random.random() < 0.02:
-                self.pick_target()
-                self.idle_ticks = 0
-            return
-        self.idle_ticks = 0
-        speed = 2.5
-        if self.state == self.S_STRESSED:
-            speed = 4
-        elif self.state == self.S_POUNCE:
-            speed = 7
-        elif self.state == self.S_HAPPY:
-            speed = 3.2
-        self.facing = 1 if dx > 0 else -1
-        nx = max(5, min(self.x() + speed * self.facing,
-                        self.screen_rect.width() - self.width() - 5))
-        self.move(int(nx), self.y())
+        self.idle_ticks += 1
 
     # ── interactions ──
     def feed(self):
@@ -1418,6 +2800,53 @@ class Pet(QWidget):
 
     def _reply(self, text):
         t = text.lower()
+        if any(k in t for k in ("cpu", "processor", "load")):
+            msg = f"CPU {self.cpu:.0f}%"
+            if self.top_cpu_pct > 5:
+                msg += f" — {self.top_cpu_name} at {self.top_cpu_pct:.0f}%"
+            return msg
+        if any(k in t for k in ("ram", "memory", "mem")):
+            return f"RAM {self.ram:.0f}%"
+        if any(k in t for k in ("temp", "temperature", "hot", "heat")):
+            if self.temp is not None:
+                return f"CPU temp {self.temp:.0f}°C"
+            return "No temp sensor found."
+        if any(k in t for k in ("disk", "storage", "space")):
+            if self.disk is not None:
+                return f"Disk {self.disk:.0f}% used"
+            return "Can't read disk usage."
+        if any(k in t for k in ("battery", "power", "charge")):
+            if self.battery is not None:
+                plug = "plugged in" if self.battery_plug else "on battery"
+                return f"{plug}, {self.battery:.0f}%"
+            return "No battery info."
+        if any(k in t for k in ("status", "system", "stats", "health", "report")):
+            return f"{self._status_line_short()}\n{self.brain.insight}"
+        if any(k in t for k in ("insight", "advice", "tip", "why", "slow", "lag")):
+            return self.brain.insight
+        if any(k in t for k in ("trend", "network", "net", "speed")):
+            det = self.brain.detail_line()
+            return det or "No network data yet."
+        if any(k in t for k in ("hog", "process", "killer")):
+            return (
+                f"CPU: {self.top_cpu_name} ({self.top_cpu_pct:.0f}%) · "
+                f"RAM: {self.brain.top_ram_name} ({self.brain.top_ram_pct:.0f}%)"
+            )
+        if any(k in t for k in ("swap",)):
+            if self.brain.swap_pct is not None:
+                return f"Swap {self.brain.swap_pct:.0f}%"
+            return "No swap info."
+        if any(k in t for k in ("uptime", "boot")):
+            return f"System up {self.brain.uptime_h:.1f} hours"
+        if any(k in t for k in ("weather",)):
+            return self.brain.weather or "Fetching weather…"
+        if any(k in t for k in ("wifi", "network name")):
+            return self.brain.wifi_line or "No WiFi info"
+        if any(k in t for k in ("gpu", "graphics", "vram")):
+            return self.brain.gpu_line or "No GPU data"
+        if any(k in t for k in ("volume", "loud")):
+            v = self.brain.volume
+            return f"Volume {v}%" if v is not None else "Unknown volume"
         for kws, reps in TALK_REPLIES:
             if any(k in t for k in kws):
                 return random.choice(reps)
@@ -1453,6 +2882,10 @@ class Pet(QWidget):
 
     def _focus_tick(self):
         self.focus_secs -= 1
+        self._update_tray_tooltip()
+        if self._panel_is_visible():
+            self._safe_panel().refresh()
+        self.update()
         if self.focus_secs <= 0:
             self.focus_timer.stop()
             self.focus_active = False
@@ -1472,21 +2905,60 @@ class Pet(QWidget):
         notify("Cat Reminder", text)
         self.say_raw(f"MEOW! {text}", 50)
 
+    def eventFilter(self, obj, event):
+        p = self._safe_panel()
+        if p is not None and p.isVisible():
+            if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                p.hide()
+                return True
+            if event.type() == QEvent.MouseButtonPress:
+                gp = event.globalPos()
+                if (not p.frameGeometry().contains(gp)
+                        and not self.frameGeometry().contains(gp)):
+                    p.hide()
+        return False
+
     # ── mouse events ──
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self.dragging = True
-            self.drag_offset = e.globalPos() - self.pos()
-            self.register_click()
+        e.accept()
+        self.raise_()
+        self.activateWindow()
+        if e.button() != Qt.LeftButton:
+            return
+        self._press_global = e.globalPos()
+        self._maybe_drag = True
+        self.dragging = False
+        self._suppress_toggle = False
+        self.drag_offset = e.globalPos() - self.pos()
+        if self._panel_is_visible():
+            self._safe_panel().hide()
+            self._suppress_toggle = True
 
     def mouseMoveEvent(self, e):
+        e.accept()
+        if self._maybe_drag and (e.globalPos() - self._press_global).manhattanLength() > CLICK_SLOP:
+            self.dragging = True
+            self.grabMouse()
         if self.dragging:
-            self.move(e.globalPos() - self.drag_offset)
+            y = self._clamp_sidebar_y(e.globalPos().y() - self.drag_offset.y())
+            self.move(self._sidebar_x(), y)
+            if self._panel_is_visible():
+                self._safe_panel().show_near_pet()
 
-    def mouseReleaseEvent(self, _):
+    def mouseReleaseEvent(self, e):
+        e.accept()
+        if e.button() != Qt.LeftButton:
+            return
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
+        if not self.dragging and not self._suppress_toggle:
+            self.toggle_panel()
+            self.stats.pet()
+            self.start_transient(self.S_PETTED, 14)
+        elif self.dragging:
+            self._save_settings()
         self.dragging = False
-        self.move(self.x(), self._ground_y_pos())
-        self.pick_target()
+        self._maybe_drag = False
 
     def enterEvent(self, _):
         self.hover = True
@@ -1497,7 +2969,7 @@ class Pet(QWidget):
         self.update()
 
     def contextMenuEvent(self, e):
-        self._build_menu(self).exec_(e.globalPos())
+        e.accept()
 
     # ── dialogs ──
     def open_talk(self):
@@ -1539,186 +3011,108 @@ class Pet(QWidget):
             self.say_raw(f"I'm {self.stats.name} now! *purrs*", 25)
             self.stats.save()
 
-    def _quit(self):
-        self.stats.save()
+    def shutdown(self):
+        try:
+            self.stats.save()
+        except Exception:
+            pass
+        p = self._safe_panel()
+        if p is not None:
+            try:
+                p.hide()
+            except RuntimeError:
+                pass
+        self.panel = None
+        app = QApplication.instance()
+        if app:
+            app.removeEventFilter(self)
+        if self.tray:
+            self.tray.hide()
+        hk = getattr(self, "_quit_hotkey", None)
+        if hk:
+            hk.stop()
         QApplication.quit()
+
+    def _quit(self):
+        self.shutdown()
 
     def closeEvent(self, e):
         self.stats.save()
         super().closeEvent(e)
 
-    def _build_menu(self, parent=None):
-        m = QMenu(parent)
-        ss = """
-            QMenu {
-                background: #1a1a28;
-                color: #d0d0e0;
-                border: 1px solid #3a3a50;
-                padding: 4px;
-                font-size: 12px;
-            }
-            QMenu::item { padding: 6px 28px; }
-            QMenu::item:selected { background: #3a3a58; }
-            QMenu::item:disabled { color: #5a5a70; }
-            QMenu::separator { height: 1px; background: #3a3a50; margin: 3px 10px; }
-        """
-        m.setStyleSheet(ss)
-
-        h = QAction(f"{self.stats.name}  Lv.{self.stats.level}  "
-                     f"♥{self.stats.happiness:.0f}", m)
-        h.setEnabled(False)
-        m.addAction(h)
-        m.addSeparator()
-
-        for txt, fn in [
-            ("Talk...", self.open_talk),
-            ("Feed Fish", self.feed),
-            ("Status", self.open_status),
-            ("Rename...", self.rename),
-            ("Resize Cat...", self.open_size),
-        ]:
-            a = QAction(txt, m)
-            a.triggered.connect(fn)
-            m.addAction(a)
-
-        m.addSeparator()
-
-        fm = m.addMenu("Focus Timer")
-        fm.setStyleSheet(ss)
-        for txt, fn in [
-            ("25 min Focus", lambda: self.start_focus(25, "focus")),
-            ("5 min Break", lambda: self.start_focus(5, "break")),
-            ("Custom...", self.open_custom_focus),
-            ("Stop", self.stop_focus),
-        ]:
-            a = QAction(txt, fm)
-            a.triggered.connect(fn)
-            fm.addAction(a)
-
-        lm = m.addMenu("Launch")
-        lm.setStyleSheet(ss)
-        for txt, fn in [
-            ("Terminal", launch_terminal),
-            ("Files", launch_files),
-            ("Browser", launch_browser)
-        ]:
-            a = QAction(txt, lm)
-            a.triggered.connect(fn)
-            lm.addAction(a)
-
-        m.addSeparator()
-
-        a = QAction("Reminder...", m)
-        a.triggered.connect(self.open_reminder)
-        m.addAction(a)
-
-        a = QAction("Top Processes", m)
-        a.triggered.connect(self.open_top_procs)
-        m.addAction(a)
-
-        m.addSeparator()
-
-        a = QAction("Quit", m)
-        a.triggered.connect(self._quit)
-        m.addAction(a)
-
-        return m
-
-    # ══════════════════════════════════════════════════════════
-    #  PAINTING — cat on pure transparent background
-    # ══════════════════════════════════════════════════════════
+    # ── painting — cat on pure transparent background ──
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
-        # DO NOT fill background — it must stay transparent
-        # p.fillRect(...) is intentionally absent
+        p.setCompositionMode(QPainter.CompositionMode_Clear)
+        p.fillRect(self.rect(), Qt.transparent)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
 
         w = self.width()
         h = self.height()
         cx = w / 2.0
-        ground = h - 20.0
+        ground = float(self.ground_line_y())
 
-        # determine pose flags
         sleeping = self.state == self.S_SLEEP
-        sitting = self.state in (self.S_SIT, self.S_GROOM, self.S_PETTED,
-                                  self.S_EATING, self.S_TALK, self.S_HAPPY)
         loafing = sleeping
+        sitting = not sleeping
 
         anim = {
-            "walk": self.walk_phase,
+            "walk": 0.0,
             "tail": self.tail_phase,
             "blink": self.blinking,
             "ear_tw": self.ear_twitch,
             "breath": self.breath_phase,
             "head_tilt": self.head_tilt,
-            "crouch": 0.5 if self.state == self.S_POUNCE else 0.0,
+            "crouch": 0.0,
             "sleeping": sleeping,
-            "sitting": sitting and not loafing,
+            "sitting": sitting,
             "loafing": loafing,
             "mouth": self.state in (self.S_EATING, self.S_TALK, self.S_STRESSED),
             "purr": self.purring,
             "happy_eyes": self.state in (self.S_HAPPY, self.S_PETTED,
                                           self.S_PLAYING, self.S_EATING),
             "alert_eyes": self.state in (self.S_ALERT, self.S_STRESSED),
-            "grooming": self.groom_phase,
-            "stretching": self.stretch_phase,
+            "grooming": 0.0,
+            "stretching": 0.0,
         }
 
         CatDraw.draw_cat(p, self.scale, self.facing, ground, cx, anim)
 
-        # ── talk bubble ──
         if self.state == self.S_TALK and self.talk_text:
             self._draw_bubble(p, cx, self.talk_text)
-        # ── hover stats ──
-        elif self.hover:
+        elif self.hover and not self._panel_is_visible():
             self._draw_hover(p, cx)
 
-        # ── focus timer ──
-        if self.focus_active and self.hover:
+        if self.focus_active:
             mm, ss = divmod(max(0, self.focus_secs), 60)
             label = "Focus" if self.focus_mode == "focus" else "Break"
-            p.setPen(QColor(255, 215, 0))
+            color = QColor(UI["accent"] if self.focus_mode == "focus" else UI["good"])
+            p.setPen(color)
             p.setFont(QFont("Sans", 9, QFont.Bold))
-            p.drawText(QRect(0, 0, w, 16), Qt.AlignCenter,
+            p.drawText(QRect(0, 2, w, 16), Qt.AlignCenter,
                        f"{label} {mm:02d}:{ss:02d}")
 
-        # ── tiny status bars ──
-        bar_w = int(40 * self.scale)
-        bar_h = max(2, int(2.5 * self.scale))
-        bar_x = int(cx - bar_w / 2)
-        bar_y = int(ground + 6)
-
-        p.setPen(Qt.NoPen)
-        # happiness
-        p.setBrush(QBrush(QColor(30, 30, 30, 80)))
-        p.drawRoundedRect(bar_x, bar_y, bar_w, bar_h, 1, 1)
-        frac = self.stats.happiness / 100.0
-        p.setBrush(QBrush(QColor("#FF69B4") if frac > 0.4 else QColor("#FF4040")))
-        p.drawRoundedRect(bar_x, bar_y, max(1, int(bar_w * frac)), bar_h, 1, 1)
-        # xp
-        bar_y2 = bar_y + bar_h + 2
-        p.setBrush(QBrush(QColor(30, 30, 30, 80)))
-        p.drawRoundedRect(bar_x, bar_y2, bar_w, bar_h, 1, 1)
-        xf = self.stats.xp / max(1, self.stats.xp_next)
-        p.setBrush(QBrush(QColor("#4488FF")))
-        p.drawRoundedRect(bar_x, bar_y2, max(1, int(bar_w * xf)), bar_h, 1, 1)
+        if self.util.get("hud", False):
+            self._draw_hud(p, w, h)
+        elif not self.util.get("sidebar", True):
+            self._draw_pet_bars(p, cx, ground)
 
     def _draw_bubble(self, p, cx, text):
         p.setFont(QFont("Sans", 9))
         fm = p.fontMetrics()
-        tw = min(fm.width(text) + 22, 240)
+        tw = min(fm.width(text) + 22, min(260, self.width() - 12))
         th = 28
-        bx = int(cx - tw / 2)
-        by = 10
+        bx = int(max(6, min(cx - tw / 2, self.width() - tw - 6)))
+        head_top = self.ground_line_y() - int(72 * self.scale)
+        by = max(6, head_top - th - 14)
 
-        # bubble
         p.setPen(QPen(QColor(50, 50, 65, 200), 1.5))
         p.setBrush(QBrush(QColor(255, 255, 255, 235)))
         p.drawRoundedRect(bx, by, tw, th, 10, 10)
 
-        # tail triangle
         tail = QPolygonF([
             QPointF(cx - 6, by + th),
             QPointF(cx, by + th + 10),
@@ -1734,113 +3128,101 @@ class Pet(QWidget):
         p.setPen(QColor(30, 30, 30))
         p.drawText(QRect(bx, by, tw, th), Qt.AlignCenter, text)
 
-    def _draw_hover(self, p, cx):
-        lines = [f"CPU {self.cpu:.0f}%  RAM {self.ram:.0f}%"]
-        if self.temp:
-            lines[0] += f"  {self.temp:.0f}°C"
+    def _draw_hud(self, p, w, h):
+        hud_h = STATUS_BAR_H - 2
+        y = h - hud_h - 1
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor(10, 10, 20, 200)))
+        p.drawRoundedRect(2, y, w - 4, hud_h, 4, 4)
+
+        segments = [
+            ("CPU", self.cpu, self.util.get("cpu_alert", 90) - 10),
+            ("RAM", self.ram, self.util.get("ram_alert", 92) - 10),
+        ]
+        if self.temp is not None:
+            segments.append(("°C", self.temp, self.util.get("temp_alert", 85) - 10))
+        if self.disk is not None:
+            segments.append(("DSK", self.disk, self.util.get("disk_alert", 90) - 10))
+
+        p.setFont(QFont("Monospace", 8, QFont.Bold))
+        slot_w = (w - 8) / max(1, len(segments))
+        for i, (label, val, warn_at) in enumerate(segments):
+            x = 4 + int(i * slot_w)
+            col = stat_color(val, warn=warn_at, crit=warn_at + 10)
+            p.setPen(col)
+            if label == "°C":
+                text = f"{val:.0f}°C"
+            else:
+                text = f"{label} {val:.0f}%"
+            p.drawText(QRect(x, y, int(slot_w), hud_h), Qt.AlignCenter, text)
+
         if self.battery is not None:
-            plug = "⚡" if self.battery_plug else "🔋"
-            lines.append(f"{plug} {self.battery:.0f}%")
-        lines.append(
-            f"♥{self.stats.happiness:.0f}  "
-            f"🐟{100 - self.stats.hunger:.0f}  "
-            f"⚡{self.stats.energy:.0f}"
-        )
+            bat_x = w - 36
+            plug = "+" if self.battery_plug else ""
+            bat_col = stat_color(
+                100 - self.battery,
+                warn=100 - self.util.get("battery_alert", 15) - 20,
+                crit=100 - self.util.get("battery_alert", 15),
+            )
+            p.setPen(bat_col)
+            p.drawText(QRect(bat_x, y, 32, hud_h), Qt.AlignCenter,
+                       f"{plug}{self.battery:.0f}%")
 
-        p.setFont(QFont("Sans", 8))
+    def _draw_pet_bars(self, p, cx, ground):
+        bar_w = int(40 * self.scale)
+        bar_h = max(2, int(2.5 * self.scale))
+        bar_x = int(cx - bar_w / 2)
+        bar_y = int(ground + 4)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor(30, 30, 30, 80)))
+        p.drawRoundedRect(bar_x, bar_y, bar_w, bar_h, 1, 1)
+        frac = self.stats.happiness / 100.0
+        p.setBrush(QBrush(QColor("#FF69B4") if frac > 0.4 else QColor("#FF4040")))
+        p.drawRoundedRect(bar_x, bar_y, max(1, int(bar_w * frac)), bar_h, 1, 1)
+        bar_y2 = bar_y + bar_h + 2
+        p.setBrush(QBrush(QColor(30, 30, 30, 80)))
+        p.drawRoundedRect(bar_x, bar_y2, bar_w, bar_h, 1, 1)
+        xf = self.stats.xp / max(1, self.stats.xp_next)
+        p.setBrush(QBrush(QColor("#4488FF")))
+        p.drawRoundedRect(bar_x, bar_y2, max(1, int(bar_w * xf)), bar_h, 1, 1)
+
+    def _draw_hover(self, p, cx):
+        text = "click"
+        p.setFont(QFont("Sans", 8, QFont.DemiBold))
         fm = p.fontMetrics()
-        max_w = max(fm.width(l) for l in lines) + 18
-        total_h = len(lines) * 15 + 10
-        bx = int(cx - max_w / 2)
-        by = 5
+        tw = fm.width(text) + 16
+        th = 18
+        head_top = self.ground_line_y() - int(72 * self.scale)
+        bx = int(max(6, min(cx - tw / 2, self.width() - tw - 6)))
+        by = max(4, head_top - th - 6)
 
-        p.setPen(QPen(QColor(50, 50, 65, 180), 1))
-        p.setBrush(QBrush(QColor(20, 20, 35, 210)))
-        p.drawRoundedRect(bx, by, max_w, total_h, 8, 8)
-
-        p.setPen(QColor(210, 210, 230))
-        for i, line in enumerate(lines):
-            p.drawText(QRect(bx, by + 5 + i * 15, max_w, 15),
-                       Qt.AlignCenter, line)
+        p.setPen(QPen(QColor(UI["rule"])))
+        p.setBrush(QBrush(QColor(UI["surface"])))
+        p.drawRoundedRect(bx, by, tw, th, 6, 6)
+        p.setPen(QColor(UI["muted"]))
+        p.drawText(QRect(bx, by, tw, th), Qt.AlignCenter, text)
 
 
-# ═══════════════════════════════════════════════════════════════
-#  TRAY ICON
-# ═══════════════════════════════════════════════════════════════
-def make_tray_icon():
-    sz = 32
-    pix = QPixmap(sz, sz)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing)
+def _tray_menu(pet):
+    """Minimal tray — everything else is in the left-click panel."""
+    m = QMenu()
+    m.setStyleSheet(f"""
+        QMenu {{ background: {UI['bg']}; color: {UI['text']};
+                border: 1px solid {UI['rule']}; padding: 4px; border-radius: 8px; }}
+        QMenu::item {{ padding: 8px 20px; border-radius: 4px; }}
+        QMenu::item:selected {{ background: {UI['surface']}; color: {UI['heading']}; }}
+    """)
+    open_a = QAction("Open panel", m)
+    open_a.triggered.connect(pet.toggle_panel)
+    m.addAction(open_a)
+    quit_a = QAction("Quit", m)
+    quit_a.triggered.connect(pet.shutdown)
+    m.addAction(quit_a)
+    return m
 
-    # head
-    p.setPen(QPen(QColor(12, 10, 14), 1.5))
-    head_grad = QRadialGradient(14, 18, 14)
-    head_grad.setColorAt(0.0, QColor(62, 58, 68))
-    head_grad.setColorAt(1.0, QColor(30, 28, 32))
-    p.setBrush(QBrush(head_grad))
-    p.drawEllipse(QPointF(16, 19), 13, 11)
 
-    # ears
-    for side in [-1, 1]:
-        ear = QPainterPath()
-        ear.moveTo(16 + side * 7, 10)
-        ear.lineTo(16 + side * 13, 1)
-        ear.lineTo(16 + side * 15, 11)
-        ear.closeSubpath()
-        p.setBrush(QBrush(QColor(30, 28, 32)))
-        p.drawPath(ear)
-        inner = QPainterPath()
-        inner.moveTo(16 + side * 8, 11)
-        inner.lineTo(16 + side * 12, 4)
-        inner.lineTo(16 + side * 14, 11)
-        inner.closeSubpath()
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(QColor(145, 105, 115)))
-        p.drawPath(inner)
-        p.setPen(QPen(QColor(12, 10, 14), 1.5))
 
-    # eyes
-    for side in [-1, 1]:
-        ex = 16 + side * 5
-        # iris
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(QColor(80, 220, 100)))
-        p.drawEllipse(QPointF(ex, 18), 3.5, 4)
-        # pupil
-        p.setBrush(QBrush(QColor(5, 5, 5)))
-        p.drawEllipse(QPointF(ex, 18), 1.2, 3.5)
-        # shine
-        p.setBrush(QBrush(QColor(255, 255, 255, 200)))
-        p.drawEllipse(QPointF(ex - 1.2, 16), 1, 1)
-
-    # nose
-    p.setBrush(QBrush(QColor(175, 115, 115)))
-    p.setPen(QPen(QColor(12, 10, 14), 0.6))
-    nose = QPainterPath()
-    nose.moveTo(16, 22)
-    nose.lineTo(14.5, 20.5)
-    nose.lineTo(17.5, 20.5)
-    nose.closeSubpath()
-    p.drawPath(nose)
-
-    # mouth
-    p.setPen(QPen(QColor(140, 95, 95), 0.8))
-    p.setBrush(Qt.NoBrush)
-    p.drawLine(QPointF(16, 22.5), QPointF(14, 24.5))
-    p.drawLine(QPointF(16, 22.5), QPointF(18, 24.5))
-
-    # whiskers
-    p.setPen(QPen(QColor(190, 190, 200, 130), 0.5))
-    for side in [-1, 1]:
-        bx = 16 + side * 8
-        p.drawLine(QPointF(bx, 19), QPointF(bx + side * 10, 17))
-        p.drawLine(QPointF(bx, 21), QPointF(bx + side * 10, 21))
-        p.drawLine(QPointF(bx, 23), QPointF(bx + side * 10, 25))
-
-    p.end()
-    return QIcon(pix)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1848,27 +3230,17 @@ def make_tray_icon():
 # ═══════════════════════════════════════════════════════════════
 def main():
     app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(True)
+    app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Desktop Cat")
 
     pet = Pet()
-    treat = TreatIcon(pet)
+    pet._quit_hotkey = QuitHotkey(pet.shutdown)
 
     tray = QSystemTrayIcon(make_tray_icon(), app)
-    tray.setContextMenu(pet._build_menu())
-    tray.setToolTip(f"{pet.stats.name} — Desktop Cat")
+    pet.tray = tray
+    tray.setContextMenu(_tray_menu(pet))
+    pet._update_tray_tooltip()
     tray.show()
-
-    hour = datetime.now().hour
-    if hour < 6:
-        g = "*yawns* ...it's so late..."
-    elif hour < 12:
-        g = "*stretches* Good morning~"
-    elif hour < 18:
-        g = "Mrrp! Good afternoon!"
-    else:
-        g = "*purrs* Good evening~"
-    QTimer.singleShot(1500, lambda: pet.say_raw(g, 40))
 
     sys.exit(app.exec_())
 

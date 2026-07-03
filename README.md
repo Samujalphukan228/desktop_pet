@@ -1,78 +1,184 @@
-# Arch Desktop Pet 🐾
+# Desktop Cat
 
-A chibi creature that lives on your desktop, wanders around, and reacts to
-your real system load — CPU, RAM, and temperature (via `psutil`).
+[![CI](https://github.com/Samujalphukan228/desktop_pet/actions/workflows/ci.yml/badge.svg)](https://github.com/Samujalphukan228/desktop_pet/actions/workflows/ci.yml)
+
+A small black cat pinned to the **edge of your screen**. It sits still, blinks, twitches its ears, and swishes its tail now and then. **Click the cat** to open a utility panel with live system stats and quick actions.
+
+No walking across your desktop. No floating treats.
 
 ## Features
-- **Idle / walking** animation, wanders along the bottom of your screen
-- **Happy** 😊 when CPU < 15% and RAM < 50%
-- **Stressed / sweating** 😰 when CPU > 80% or RAM > 88% (and moves faster)
-- **Sleepy** 💤 after sitting still a while with no real activity
-- **Pettable** — left-click it for a heart reaction
-- **Playful** — click it 3+ times quickly and it gets extra excited
-- **Random idle tricks** — spins, jumps, or waves on its own every so often
-- **Reacts to your real keyboard/mouse activity** — gets "alert" when you type/click fast (needs `pynput`, X11 only)
-- **Feedable** — drag the little treat icon (bottom-right of screen) onto the pet
-- **Talk to it** — right-click → "Talk to Pet..." and type a message, it'll reply in a speech bubble
-- **Draggable** — click and drag anywhere on screen
-- **Live stats bubble** — hover over it to see CPU / RAM / temp
-- **System tray icon** with Talk / Feed / Quit
-- Transparent, frameless, always-on-top window — no taskbar entry
 
-## Install (Arch Linux)
+- **Sidebar cat** — stays on the left or right edge; drag vertically to reposition
+- **Idle animations** — blink, ear twitches, occasional tail swish
+- **Command panel** — CPU, RAM, temp, disk, battery, insights, and natural-language commands
+- **Clipboard history** — last 10 copies in memory (click to re-copy)
+- **Notes scratchpad** — auto-saved to `~/.config/desktop_pet/notes.txt`
+- **System tray** — open panel or quit
+- **Workspace follow** — jumps with you on Hyprland, Sway, i3, or EWMH desktops
+- **Global quit** — `Super+C` or `Ctrl+Shift+C`
+
+## Quick start
+
+**Arch Linux:**
 
 ```bash
-sudo pacman -S python-pyqt5 python-psutil
-pip install pynput --break-system-packages
+git clone https://github.com/Samujalphukan228/desktop_pet.git
+cd desktop_pet
+./install.sh
+./run.sh
 ```
 
-`pynput` (used for reacting to your real keyboard/mouse activity) isn't always
-in the official Arch repos, so pip is the most reliable way to get it. The pet
-still works fine without it — it just won't have the "alert" reaction to fast
-typing/clicking.
-
-(If you use lm_sensors for CPU temp readings, also: `sudo pacman -S lm_sensors` then run `sudo sensors-detect`.)
-
-## Run
+**Other distros (manual):**
 
 ```bash
-python3 pet.py
+pip install -r requirements.txt
+pip install -r requirements-optional.txt   # optional: activity detection
+./run.sh
 ```
 
-If you're on Wayland (most modern Arch installs), force X11 mode:
-```bash
-QT_QPA_PLATFORM=xcb python3 pet.py
+On **Wayland**, the app runs through **XWayland** automatically (`QT_QPA_PLATFORM=xcb`). A harmless `Xlib.xauth` warning is normal.
+
+## Controls
+
+| Action | Result |
+|--------|--------|
+| **Left-click cat** | Open utility panel |
+| **Drag cat** | Move along screen edge |
+| **Tray icon** | Open panel / Quit |
+| **Super+C** | Quit completely |
+
+## Panel tabs
+
+| Tab | What it does |
+|-----|----------------|
+| **Dash** | Live stats, smart insights, quick actions |
+| **Tools** | DND, weather, GPU, WiFi, volume, brightness, process watch |
+| **Clipboard** | Last 10 copied snippets (in-memory, cleared on quit) |
+| **Notes** | Scratchpad with 600 ms auto-save |
+| **More** | Focus timer, launch apps, cat settings, alerts, quit |
+
+### Command bar examples
+
+Type in the command bar at the bottom of the panel (`help` for the full list):
+
+| Command | Action |
+|---------|--------|
+| `status` | Full system summary |
+| `insight` / `why is it slow` | Smart diagnosis |
+| `cpu` / `ram` / `temp` | Quick stat |
+| `lock` / `mute` | Session & audio |
+| `kill cpu` / `kill ram` | Kill top resource hog |
+| `focus 25` | 25-minute focus timer |
+| `remind 10m stand up` | Set a reminder |
+| `open firefox` | Launch an app |
+| `copy report` | Copy system report to clipboard |
+| `dnd` | Toggle Do Not Disturb |
+| `weather` / `city London` | Weather via wttr.in |
+| `wifi` / `gpu` | Network & GPU info |
+| `volume 40` / `brightness 60` | Audio & screen |
+| `watch docker` | Alert when a process starts/stops |
+| `note buy milk` | Append to notes scratchpad |
+| `suspend` | Suspend system |
+
+## Requirements
+
+| Package | Required | Purpose |
+|---------|----------|---------|
+| Python 3.10+ | Yes | Runtime |
+| PyQt5 | Yes | UI & rendering |
+| psutil | Yes | System stats |
+| X11 or XWayland | Yes | Frameless overlay window |
+| pynput | No | Faster typing/click reactions |
+| playerctl | No | Media toggle |
+| libnotify | No | Desktop notifications |
+| lm_sensors | No | CPU temperature |
+| xorg-xprop | No | Workspace following (EWMH) |
+
+## Configuration
+
+Files live in `~/.config/desktop_pet/`:
+
+| File | Purpose |
+|------|---------|
+| `settings.json` | Scale, edge position, utility toggles & alert thresholds |
+| `save.json` | Cat name, level, happiness/hunger stats |
+| `notes.txt` | Notes scratchpad content |
+
+Example `settings.json`:
+
+```json
+{
+  "scale": 1.0,
+  "sidebar_y": 420,
+  "util": {
+    "hud": false,
+    "sidebar": true,
+    "edge": "right",
+    "alerts": true,
+    "alert_cooldown": 300,
+    "cpu_alert": 90,
+    "ram_alert": 92,
+    "temp_alert": 85,
+    "disk_alert": 90,
+    "battery_alert": 15
+  }
+}
 ```
 
-## Autostart on login (optional)
+- **Reset position** — More tab → Reset Position
+- **Switch edge** — More tab → Switch Edge (left/right)
 
-Create `~/.config/autostart/desktop-pet.desktop`:
+## Autostart
+
+1. Copy `desktop-pet.desktop` to `~/.config/autostart/`
+2. Edit the `Exec=` line to point at your clone:
 
 ```ini
-[Desktop Entry]
-Type=Application
-Exec=python3 /full/path/to/pet.py
-Hidden=false
-NoDisplay=false
-X-GNOME-Autostart-enabled=true
-Name=Desktop Pet
+Exec=sh -c 'cd /path/to/desktop_pet && ./run.sh'
 ```
 
-Replace `/full/path/to/pet.py` with the actual path (e.g. `/home/samujal/desktop_pet/pet.py`).
-This works with most desktop environments / window managers that honor
-XDG autostart (GNOME, KDE, XFCE). For tiling WMs like i3/sway/hyprland,
-add `exec python3 /full/path/to/pet.py` to your WM config instead.
+## Customizing the cat look
 
-## Customizing
+All drawing code is in **`cat_design.py`** — colors, poses, and the tray icon. Edit that file to change appearance; `pet.py` handles behavior and the panel.
 
-- **Look**: all drawing happens in `Pet.paintEvent()` in `pet.py` — colors,
-  shapes, expressions are plain `QPainter` calls, easy to tweak.
-- **Thresholds**: see `decide_state()` — change the CPU/RAM percentages that
-  trigger happy/stressed/sleepy states.
-- **Speed / movement**: see `move_step()`.
-- **Multiple pets**: just instantiate `Pet()` more than once in `main()`.
+## Project layout
 
-## Notes
-- Tested logic for PyQt5 on Linux/X11. On Wayland, "always-on-top, frameless,
-  click-through" window behavior can vary by compositor — if it doesn't
-  behave under Wayland, try running under XWayland or with `QT_QPA_PLATFORM=xcb`.
+```
+desktop_pet/
+├── .github/
+│   ├── workflows/ci.yml    # GitHub Actions
+│   └── dependabot.yml
+├── cat_design.py           # Cat appearance (edit this to restyle)
+├── pet.py                  # Behavior, panel, system monitor
+├── run.sh                  # Launch script (sets XWayland)
+├── install.sh              # Arch install helper
+├── requirements.txt
+├── requirements-optional.txt
+├── desktop-pet.desktop
+├── LICENSE
+└── README.md
+```
+
+## Development
+
+```bash
+# Syntax & import checks (same as CI)
+python3 -m py_compile pet.py cat_design.py
+python3 -c "from cat_design import CatDraw, make_tray_icon"
+
+# Shell lint
+shellcheck install.sh run.sh
+```
+
+CI runs on every push and pull request to `main`: Python compile checks, `cat_design` import test, and ShellCheck on scripts.
+
+## Background features
+
+- **SystemBrain** — CPU/RAM trends, network speed, swap, load average
+- **Smart alerts** — threshold warnings, sustained-load detection, ~90 min break reminders
+- **Tray tooltip** — live stats when something looks off
+- **Talk** — ask about cpu, ram, insight, hog, network, swap, uptime, etc.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

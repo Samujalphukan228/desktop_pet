@@ -1,3 +1,2 @@
-PyQt5
-psutil
-pynput
+PyQt5>=5.15
+psutil>=5.9
